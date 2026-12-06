@@ -17,8 +17,24 @@ python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ./run_preview.command c270 --port /dev/cu.usbmodemXXXX   # also drive the Arduino
 ```
 
-Keys: 1 silhouette, 2 skeleton, 3 motion, 4 parts, f framing, g gestures, m mirror, r record, q quit.
+Keys: 1 silhouette, 2 skeleton, 3 motion, 4 parts, 5 hand, f framing, g gestures, m mirror, r record, q quit.
+
+## Simulate the panel at physical size
+
+```bash
+./run_preview.command macbook --sim                         # preview plus a true-size panel window
+./run_preview.command macbook --sim --sim-args "--gap-mm 30 --origin top-right"
+```
+
+`sim.py` replaces the Arduino: it decodes the exact serial bytes (strip order, gamma, checksum), applies
+the FastLED power cap, and draws each LED at its wired position through a model of the divider walls,
+diffuser gap, scatter and bleed, at the physical pitch (default 33.3 mm, 30 LEDs/m). It picks the largest
+scale that fits the screen and says how close to view it from; on an external monitor, `--sim-args
+"--scale 1"` gives true size. Check the 5 cm ruler bar with a real ruler and nudge with `[` `]` if needed.
+Simulator keys: `-` `=` diffuser gap, `w` walls, `s` scale, `q` quit.
 
 - `ledgrid.py`: tracking, distance zones, auto-framing, mapping, serial output
 - `arduino/ledgrid/ledgrid.ino`: LED control (FastLED, pin 6, 500000 baud)
+- `sim.py`: true-size panel simulator (decodes the serial stream like the Arduino)
 - `fake_arduino.py`: test the serial protocol without hardware
+- `tools/zone_replay.py`: replay a raw recording through the distance-zone logic

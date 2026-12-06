@@ -22,6 +22,9 @@ it ends when the hand is out of view for 2 s (or press 1-4).
 
 import argparse
 import os
+import shlex
+import subprocess
+import sys
 import time
 from collections import Counter, deque
 
@@ -742,6 +745,9 @@ def main():
                     help="camera profile: picks the device by name and its zone thresholds")
     ap.add_argument("--camera", help="override: camera index, or a video file path")
     ap.add_argument("--port", help="Arduino serial port, e.g. /dev/cu.usbmodem1101")
+    ap.add_argument("--sim", action="store_true",
+                    help="drive the true-size panel simulator (sim.py) through a virtual serial port")
+    ap.add_argument("--sim-args", default="", help='extra sim.py options, e.g. "--gap-mm 30 --origin top-right"')
     ap.add_argument("--baud", type=int, default=500000)
     ap.add_argument("--brightness", type=float, default=0.6, help="0..1, also limits power draw")
     ap.add_argument("--rotate", type=int, choices=[0, 90, 180, 270], default=0, help="panel orientation fix")
@@ -785,6 +791,13 @@ def main():
     parts = PartMapper()
     hand_s = HandSmoother()
     hand_pts = None
+    sim_proc = None
+    if args.sim:  # the simulator decodes the same bytes an Arduino would get
+        sim_proc = subprocess.Popen([sys.executable, os.path.join(HERE, "sim.py")] + shlex.split(args.sim_args),
+                                    stdout=subprocess.PIPE, text=True)
+        args.port = sim_proc.stdout.readline().strip()
+        args.baud = 115200  # virtual ports reject 500000; sim.py paces frames like the real link instead
+        print(f"simulator on {args.port}", flush=True)
     leds = LedSerial(args.port, args.baud) if args.port else None
     zone_steady = Steady(args.zone_window, 0.7)
     framer = None
@@ -992,6 +1005,9 @@ def main():
         rec.stop()
         if leds:
             leds.close()
+        if sim_proc:
+            time.sleep(0.3)  # let the blank frame land
+            sim_proc.terminate()
         tracker.close()
         parts.close()
         cap.release()

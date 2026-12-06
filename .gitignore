@@ -5,3 +5,4 @@ snapshots/
 models/*.tflite
 models/*.task
 .DS_Store
+sim_calibration.json

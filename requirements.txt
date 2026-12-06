@@ -3,3 +3,4 @@ opencv-python
 numpy
 pyserial
 pyobjc-framework-AVFoundation; sys_platform == "darwin"
+pyobjc-framework-Quartz; sys_platform == "darwin"
