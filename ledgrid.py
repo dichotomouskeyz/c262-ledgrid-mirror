@@ -598,10 +598,9 @@ def list_cameras():
     """Camera names in the order OpenCV's AVFoundation backend numbers them."""
     try:
         import AVFoundation as AVF
-        types = [AVF.AVCaptureDeviceTypeBuiltInWideAngleCamera, AVF.AVCaptureDeviceTypeExternal]
-        session = AVF.AVCaptureDeviceDiscoverySession.discoverySessionWithDeviceTypes_mediaType_position_(
-            types, AVF.AVMediaTypeVideo, 0)
-        return [str(d.localizedName()) for d in session.devices()]
+        # OpenCV's backend indexes [AVCaptureDevice devicesWithMediaType:], so use that same (deprecated)
+        # call rather than a discovery session, whose order can differ once an external camera is plugged in.
+        return [str(d.localizedName()) for d in AVF.AVCaptureDevice.devicesWithMediaType_(AVF.AVMediaTypeVideo)]
     except Exception:
         return []
 
