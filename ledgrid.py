@@ -77,6 +77,10 @@ FACE_POINTS = range(0, 11)  # nose, eyes, ears, mouth
 HAND_EDGES = [(c.start, c.end) for c in vision.HandLandmarksConnections.HAND_CONNECTIONS]
 L_SHOULDER, R_SHOULDER, L_HIP, R_HIP = 11, 12, 23, 24
 KNEES, ANKLES = (25, 26), (27, 28)
+NOSE = 0
+# Nose-to-shoulder-midpoint distance is 0.61x shoulder width when facing the camera (median of 241 frontal
+# frames, IQR 0.58-0.64, recording 2026-12-06 15:27). Unlike shoulder width it barely shrinks when you turn.
+NECK_TO_SHOULDERS = 1 / 0.61
 
 
 # --------------------------------------------------------------------------- tracking
@@ -145,9 +149,15 @@ class Tracker:
 
 # --------------------------------------------------------------------------- zones
 
-def body_metrics(landmarks, mask):
-    """Distance cues that do not depend on camera height: shoulder width and which joints are in view."""
-    m = {"person": False, "shoulder_w": 0.0, "hips": 0, "knees": 0, "ankles": 0, "mask_area": 0.0, "bbox": None}
+def body_metrics(landmarks, mask, aspect):
+    """Distance cues that do not depend on camera height or which way you face.
+
+    scale = max(shoulder width, nose-to-shoulders converted to a shoulder width), as a share of frame width.
+    Shoulder width alone collapses when you turn sideways, which made a seated person look far away.
+    aspect = frame height / width, to put vertical distances in frame-width units.
+    """
+    m = {"person": False, "shoulder_w": 0.0, "neck": 0.0, "scale": 0.0, "hips": 0, "knees": 0, "ankles": 0,
+         "mask_area": 0.0, "bbox": None}
     if mask is not None:
         person = mask > 0.5
         m["mask_area"] = float(person.mean())
@@ -162,25 +172,30 @@ def body_metrics(landmarks, mask):
             lm = landmarks[i]
             return (lm.visibility or 0) > 0.5 and 0 <= lm.x <= 1 and 0 <= lm.y <= 1
         if seen(L_SHOULDER) and seen(R_SHOULDER):
-            m["shoulder_w"] = abs(landmarks[L_SHOULDER].x - landmarks[R_SHOULDER].x)  # share of frame width
+            ls, rs = landmarks[L_SHOULDER], landmarks[R_SHOULDER]
+            m["shoulder_w"] = abs(ls.x - rs.x)  # share of frame width
+            if seen(NOSE):
+                nose = landmarks[NOSE]
+                m["neck"] = float(np.hypot(nose.x - (ls.x + rs.x) / 2, (nose.y - (ls.y + rs.y) / 2) * aspect))
+        m["scale"] = max(m["shoulder_w"], NECK_TO_SHOULDERS * m["neck"])
         m["hips"] = int(seen(L_HIP) or seen(R_HIP))
         m["knees"] = int(any(seen(i) for i in KNEES))
         m["ankles"] = int(any(seen(i) for i in ANKLES))
-        m["person"] = m["person"] or m["shoulder_w"] > 0
+        m["person"] = m["person"] or m["scale"] > 0
     return m
 
 
 def classify_zone(m, args):
     if not m["person"]:
         return None
-    sw = m["shoulder_w"]
-    if sw >= args.close_shoulders:
-        return "close"
-    if sw >= 1.5 * args.full_shoulders and not m["hips"]:  # seated at a desk: hips hidden, shoulders fairly wide
-        return "close"
-    if sw and (sw < args.full_shoulders or m["ankles"]):
-        return "full"
-    if sw:
+    sc = m["scale"]
+    if sc:
+        if sc >= args.close_shoulders:
+            return "close"
+        if sc < args.full_shoulders or m["ankles"]:
+            return "full"
+        if not m["hips"]:  # seated at a desk, or near enough that the hips are below the frame
+            return "close"
         return "upper"
     # shoulders not found: fall back to how much of the frame the silhouette covers
     a = m["mask_area"]
@@ -225,7 +240,7 @@ def target_box(zone, m, landmarks, ginfo, W, H, margin):
     else:  # close: head, shoulders and any raised hand
         if landmarks is not None and m["shoulder_w"]:
             (lx, ly), (rx, ry) = px(L_SHOULDER), px(R_SHOULDER)
-            sw = abs(lx - rx)
+            sw = m["scale"] * W  # turn-proof width, so turning sideways does not shrink the frame
             cx = (lx + rx) / 2
             x0, x1, y0, y1 = cx - 1.1 * sw, cx + 1.1 * sw, by0, max(ly, ry) + 0.5 * sw
         else:
@@ -476,7 +491,7 @@ def render_panel(grid_rgb, size):
 class Recorder:
     """'r' key: saves the preview video, the raw camera video, and a per-frame CSV."""
 
-    FIELDS = ["frame", "t", "zone", "zone_raw", "mode", "override", "shoulder_w", "hips", "knees", "ankles",
+    FIELDS = ["frame", "t", "zone", "zone_raw", "mode", "override", "shoulder_w", "neck", "scale", "hips", "knees", "ankles",
               "mask_area", "box_cx", "box_cy", "box_size", "hand", "raw_name", "raw_score", "handed",
               "hand_size", "hand_x", "hand_y", "clipped", "accepted", "vote_share", "switched_to", "fps"]
 
@@ -729,7 +744,7 @@ def main():
             if mode == "silhouette" or mask is None or count % args.mask_every == 0:
                 mask = tracker.mask(rgb)
             landmarks = tracker.landmarks(rgb)
-            metrics = body_metrics(landmarks, mask)
+            metrics = body_metrics(landmarks, mask, H / W)
             zone_raw = classify_zone(metrics, args)
             zone = zone_steady.update(zone_raw, t_now)
             if zone != prev_zone:  # new zone: its default mode returns, gestures start fresh
@@ -810,7 +825,7 @@ def main():
             else:
                 gtxt = "ready"
             status = (f"zone {zone or 'nobody'}  |  {mode}{' (override)' if override else ''}  |  "
-                      f"gestures: {gtxt}  |  shoulders {metrics['shoulder_w']:.2f}  |  "
+                      f"gestures: {gtxt}  |  size {metrics['scale']:.2f}  |  "
                       f"framing {'on' if framing else 'off'}  |  {fps:4.1f} fps")
             if leds:
                 status += f"  |  serial {leds.frames}"
@@ -828,7 +843,8 @@ def main():
                 gi = ginfo or {}
                 rec.write(preview, frame, {
                     "zone": zone or "", "zone_raw": zone_raw or "", "mode": mode, "override": override or "",
-                    "shoulder_w": round(metrics["shoulder_w"], 3), "hips": metrics["hips"],
+                    "shoulder_w": round(metrics["shoulder_w"], 3), "neck": round(metrics["neck"], 3),
+                    "scale": round(metrics["scale"], 3), "hips": metrics["hips"],
                     "knees": metrics["knees"], "ankles": metrics["ankles"],
                     "mask_area": round(metrics["mask_area"], 3), "box_cx": round(box[0], 1),
                     "box_cy": round(box[1], 1), "box_size": round(box[2], 1),
