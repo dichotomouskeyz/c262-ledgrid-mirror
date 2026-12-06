@@ -1,0 +1,5 @@
+mediapipe
+opencv-python
+numpy
+pyserial
+pyobjc-framework-AVFoundation; sys_platform == "darwin"

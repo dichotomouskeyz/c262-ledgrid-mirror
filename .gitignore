@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+recordings/
+snapshots/
+models/*.tflite
+models/*.task
+.DS_Store
