@@ -13,9 +13,11 @@ Each zone has a default display mode (--zone-modes). A gesture or a 1/2/3 key ov
 you change zone. Auto-framing zooms the 15x15 grid onto you so you fill the panel at any distance.
 
 Keys in the preview window:
-    1 silhouette  2 skeleton  3 motion  4 parts  f auto-framing  g gestures  m mirror  r record  q / Esc quit
+    1 silhouette  2 skeleton  3 motion  4 parts  5 hand  f auto-framing  g gestures  m mirror  r record  q / Esc quit
 
-Gestures: open palm = parts, victory = skeleton, pointing up = motion.
+Gestures: open palm = parts, victory = skeleton, pointing up = motion, closed fist = hand.
+Hand mode zooms onto your hand and draws each finger in its own color; gestures pause while it is on, and
+it ends when the hand is out of view for 2 s (or press 1-4).
 """
 
 import argparse
@@ -42,7 +44,7 @@ CAMERA_PROFILES = {
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODELS = os.path.join(HERE, "models")
 
-MODES = ["silhouette", "skeleton", "motion", "parts"]
+MODES = ["silhouette", "skeleton", "motion", "parts", "hand"]
 MODE_COLOR = {  # RGB, before brightness and gamma
     "silhouette": (255, 190, 110),
     "skeleton": (110, 170, 255),
@@ -51,7 +53,15 @@ MODE_COLOR = {  # RGB, before brightness and gamma
 ZONES = ["close", "upper", "full"]
 DEFAULT_ZONE_MODES = "close=parts,upper=parts,full=parts"
 GESTURE_ZONES = {"close", "upper"}  # the recording showed hands unreadable / false readings in full view
-GESTURE_TO_MODE = {"Open_Palm": "parts", "Victory": "skeleton", "Pointing_Up": "motion"}
+GESTURE_TO_MODE = {"Open_Palm": "parts", "Victory": "skeleton", "Pointing_Up": "motion", "Closed_Fist": "hand"}
+
+# Hand mode: the grid zooms onto one hand and draws each finger as its own one-LED-wide line.
+FINGERS = [(1, 2, 3, 4), (5, 6, 7, 8), (9, 10, 11, 12), (13, 14, 15, 16), (17, 18, 19, 20)]  # thumb..pinky
+PALM = (0, 1, 5, 9, 13, 17)
+# label -> (RGB, brightness). 1 palm, 2-6 finger segments, 7-11 fingertips.
+FINGER_RGB = [(255, 110, 60), (255, 220, 60), (90, 255, 120), (60, 210, 255), (200, 120, 255)]
+HAND_LABELS = [((0, 0, 0), 0.0), ((255, 235, 215), 0.3)] + [(c, 0.75) for c in FINGER_RGB] + [(c, 1.0) for c in FINGER_RGB]
+HAND_WEIGHT = np.array([0, 0.6] + [1.5] * 5 + [1.8] * 5, np.float32)  # fingers beat palm, tips beat segments
 
 # Body parts: each LED tile shows one part, so a hand in front of the face stays a hand.
 PARTS = ["head", "hand", "arm", "torso", "leg"]
@@ -425,6 +435,76 @@ def map_parts(lab):
     return PART_COLOR[winner] * bright[..., None]
 
 
+class HandSmoother:
+    """Steadies the 21 hand points between frames; drops the hand after a short gap."""
+
+    def __init__(self, alpha=0.55, keep_frames=8):
+        self.alpha, self.keep = alpha, keep_frames
+        self.pts, self.lost, self.last_seen = None, 0, 0.0
+
+    def update(self, ginfo, W, H, t):
+        if ginfo and ginfo.get("hand"):
+            p = np.array([(l.x * W, l.y * H) for l in ginfo["landmarks"]], np.float32)
+            if self.pts is None or np.abs(p - self.pts).max() > 0.25 * W:  # new hand, or a jump: no easing
+                self.pts = p
+            else:
+                self.pts = self.pts + (p - self.pts) * self.alpha
+            self.lost, self.last_seen = 0, t
+        else:
+            self.lost += 1
+            if self.lost > self.keep:
+                self.pts = None
+        return self.pts
+
+
+def hand_box(pts, W, H, margin=1.35):
+    """Square box around the hand so it fills the panel."""
+    (x0, y0), (x1, y1) = pts.min(0), pts.max(0)
+    size = float(np.clip(max(x1 - x0, y1 - y0) * margin, 0.15 * H, W))
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    cx = float(np.clip(cx, size / 2, W - size / 2)) if size <= W else W / 2
+    cy = float(np.clip(cy, size / 2, H - size / 2)) if size <= H else H / 2
+    return cx, cy, size
+
+
+def finger_extension(pts):
+    """0..1 per finger (thumb..pinky): 1 = straight out, 0 = folded. Works at any hand size or angle."""
+    palm = float(np.linalg.norm(pts[9] - pts[0])) + 1e-6  # wrist to middle knuckle
+    ext = []
+    for f, chain in enumerate(FINGERS):
+        if f == 0:  # thumb: how far the tip sits from the index knuckle
+            r = np.linalg.norm(pts[4] - pts[5]) / palm
+            ext.append(np.clip((r - 0.35) / 0.45, 0, 1))
+        else:  # tip-to-wrist against knuckle-to-wrist: about 1.9 straight, under 1.1 curled
+            r = np.linalg.norm(pts[chain[-1]] - pts[0]) / (np.linalg.norm(pts[chain[0]] - pts[0]) + 1e-6)
+            ext.append(np.clip((r - 1.1) / 0.6, 0, 1))
+    return np.array(ext, np.float32)
+
+
+def map_hand(pts, box, size=300):
+    """Hand points -> 15x15 RGB: dim palm, one colored line per finger, bright fingertips.
+    Each tile takes its dominant label so neighbouring fingers stay separate colors."""
+    cx, cy, bs = box
+    q = ((pts - np.float32([cx - bs / 2, cy - bs / 2])) / bs * size).astype(np.int32)
+    lab = np.zeros((size, size), np.uint8)
+    thick = size // N  # one LED wide
+    cv2.fillConvexPoly(lab, cv2.convexHull(q[list(PALM)]), 1)
+    for f, chain in enumerate(FINGERS):
+        for a, b in zip(chain[:-1], chain[1:]):  # thumb from its base joint, the others from the knuckle
+            cv2.line(lab, tuple(q[a]), tuple(q[b]), 2 + f, thick)
+        cv2.circle(lab, tuple(q[chain[-1]]), int(thick * 0.75), 7 + f, -1)
+    cov = np.stack([to_grid((lab == k).astype(np.float32)) for k in range(len(HAND_LABELS))], -1)
+    cov[..., 0] = 0
+    winner = (cov * HAND_WEIGHT).argmax(-1)
+    win_cov = np.take_along_axis(cov, winner[..., None], -1)[..., 0]
+    rgb = np.array([c for c, _ in HAND_LABELS], np.float32)[winner]
+    ext = finger_extension(pts)
+    fac = np.concatenate([[1.0, 1.0], 0.25 + 0.75 * ext, 0.25 + 0.75 * ext]).astype(np.float32)  # folded = dim
+    gain = (np.array([b for _, b in HAND_LABELS], np.float32) * fac)[winner]
+    bright = np.clip(win_cov / 0.25, 0, 1) * gain  # a quarter of a tile covered is enough to light it
+    return rgb * bright[..., None]
+
+
 # --------------------------------------------------------------------------- preview drawing
 
 def draw_view(frame, mode, mask, landmarks, ginfo, accepted, box, zone, height=480, part_labels=None):
@@ -703,6 +783,8 @@ def main():
     tracker = Tracker(use_gestures=not args.no_gestures)
     motion = MotionMapper()
     parts = PartMapper()
+    hand_s = HandSmoother()
+    hand_pts = None
     leds = LedSerial(args.port, args.baud) if args.port else None
     zone_steady = Steady(args.zone_window, 0.7)
     framer = None
@@ -748,17 +830,23 @@ def main():
             zone_raw = classify_zone(metrics, args)
             zone = zone_steady.update(zone_raw, t_now)
             if zone != prev_zone:  # new zone: its default mode returns, gestures start fresh
-                override, gesture_name = None, None
+                if override != "hand":  # hand mode follows the hand, not the body, so it survives zone changes
+                    override = None
+                gesture_name = None
                 votes.clear()
                 prev_zone = zone
 
             # gestures only where the recording showed they read reliably
-            gestures_live = tracker.gestures_on and zone in GESTURE_ZONES
-            if not gestures_live:
+            gestures_live = tracker.gestures_on and zone in GESTURE_ZONES and mode != "hand"
+            hand_live = mode == "hand"  # hand mode needs the hand points every frame, in any zone
+            if not (gestures_live or hand_live):
                 ginfo = None
-            elif count % args.gesture_every == 0:
+            elif hand_live or count % args.gesture_every == 0:
                 ginfo = tracker.gesture(rgb)
-            accepted = (ginfo["name"] if ginfo and ginfo["hand"] and ginfo["name"] in GESTURE_TO_MODE
+            hand_pts = hand_s.update(ginfo, W, H, t_now) if hand_live else None
+            if hand_live and t_now - hand_s.last_seen > 2.0:  # hand gone for 2 s: back to the zone's mode
+                override = None
+            accepted = (ginfo["name"] if gestures_live and ginfo and ginfo["hand"] and ginfo["name"] in GESTURE_TO_MODE
                         and ginfo["score"] >= args.gesture_threshold else None)
             # Voting instead of an unbroken hold: confidence flickers frame to frame, so a gesture
             # triggers when it wins enough of the last window, and re-arms once it fades.
@@ -774,18 +862,28 @@ def main():
                     gesture_name = top
                     override = switched = GESTURE_TO_MODE[top]
                     fired_at, fired_text = t_now, f"{top} -> {override}"
+                    if override == "hand":
+                        hand_s.last_seen = t_now  # give the hand mode its 2 s grace from the trigger
             elif held < args.gesture_votes / 2:
                 gesture_name = None
             mode = override or zone_modes.get(zone, mode)
 
             # 2. framing + visual mapping
-            target = target_box(zone, metrics, landmarks, ginfo, W, H, args.margin) if framing else None
+            if not framing:
+                target = None
+            elif mode == "hand" and hand_pts is not None:
+                target = hand_box(hand_pts, W, H)
+            else:
+                target = target_box(zone, metrics, landmarks, ginfo, W, H, args.margin)
+            framer.speed = 0.3 if mode == "hand" else args.frame_speed  # hands move fast; follow them closely
             box = framer.update(target)
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             motion_level = motion(gray, box)  # always updated so switching to motion has no jump
             if mode != "parts":
                 part_labels = None
-            if zone is None:
+            if mode == "hand":
+                rgbf = map_hand(hand_pts, box) if hand_pts is not None else np.zeros((N, N, 3), np.float32)
+            elif zone is None:
                 rgbf = np.zeros((N, N, 3), np.float32)  # nobody there: fade out
             elif mode == "parts":
                 if part_labels is None or count % args.parts_every == 0:
@@ -799,7 +897,12 @@ def main():
                 else:
                     level = motion_level
                 rgbf = level[..., None] * np.array(MODE_COLOR[mode], np.float32)
-            smooth = rgbf if mode == "motion" else smooth * 0.4 + rgbf * 0.6  # calm flicker
+            if mode == "motion":
+                smooth = rgbf
+            elif mode == "hand":  # points are already smoothed; keep fingers crisp
+                smooth = smooth * 0.15 + rgbf * 0.85
+            else:
+                smooth = smooth * 0.4 + rgbf * 0.6  # calm flicker
             grid = (smooth * args.brightness).clip(0, 255).astype(np.uint8)
 
             # 3. serial
@@ -816,6 +919,8 @@ def main():
                 cv2.rectangle(panel, (0, 0), (panel.shape[1] - 1, panel.shape[0] - 1), (90, 220, 90), 8)
             if not tracker.gestures_on:
                 gtxt = "off"
+            elif mode == "hand":
+                gtxt = "paused in hand mode" + ("" if hand_pts is not None else " (no hand seen)")
             elif not gestures_live:
                 gtxt = "not in this zone"
             elif now - fired_at < 1.5:
@@ -863,8 +968,10 @@ def main():
                 k = cv2.waitKey(1) & 0xFF
                 if k in (ord("q"), 27):
                     break
-                if k in (ord("1"), ord("2"), ord("3"), ord("4")):
+                if k in (ord("1"), ord("2"), ord("3"), ord("4"), ord("5")):
                     override = MODES[k - ord("1")]
+                    if override == "hand":
+                        hand_s.last_seen = time.monotonic()
                 if k == ord("f"):
                     framing = not framing
                 if k == ord("m"):
