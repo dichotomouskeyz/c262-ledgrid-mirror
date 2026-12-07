@@ -19,6 +19,10 @@ python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 Keys: 1 silhouette, 2 skeleton, 3 motion, 4 parts, 5 hand, f framing, g gestures, m mirror, r record, q quit.
 
+The panel uses one color (`--color 255,200,140` by default); head, hands, arms, torso and legs differ by
+brightness, and in hand mode neighbouring fingers alternate between two levels. `c` or `--multicolor` switches
+to a color per part.
+
 ## Simulate the panel at physical size
 
 ```bash
@@ -38,3 +42,4 @@ Simulator keys: `-` `=` diffuser gap, `w` walls, `s` scale, `q` quit.
 - `sim.py`: true-size panel simulator (decodes the serial stream like the Arduino)
 - `fake_arduino.py`: test the serial protocol without hardware
 - `tools/zone_replay.py`: replay a raw recording through the distance-zone logic
+- `tools/noise_replay.py`: replay a raw recording and measure tile flicker, stray patches and framing drift

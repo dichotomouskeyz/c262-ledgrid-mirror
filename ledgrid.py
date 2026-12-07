@@ -13,10 +13,13 @@ Each zone has a default display mode (--zone-modes). A gesture or a 1/2/3 key ov
 you change zone. Auto-framing zooms the 15x15 grid onto you so you fill the panel at any distance.
 
 Keys in the preview window:
-    1 silhouette  2 skeleton  3 motion  4 parts  5 hand  f auto-framing  g gestures  m mirror  r record  q / Esc quit
+    1 silhouette  2 skeleton  3 motion  4 parts  5 hand  c one color / color per part
+    f auto-framing  g gestures  m mirror  r record  q / Esc quit
+
+The panel shows one color (--color R,G,B); parts and fingers are told apart by brightness.
 
 Gestures: open palm = parts, victory = skeleton, pointing up = motion, closed fist = hand.
-Hand mode zooms onto your hand and draws each finger in its own color; gestures pause while it is on, and
+Hand mode zooms onto your hand and draws each finger as its own line; gestures pause while it is on, and
 it ends when the hand is out of view for 2 s (or press 1-4).
 """
 
@@ -65,6 +68,8 @@ PALM = (0, 1, 5, 9, 13, 17)
 FINGER_RGB = [(255, 110, 60), (255, 220, 60), (90, 255, 120), (60, 210, 255), (200, 120, 255)]
 HAND_LABELS = [((0, 0, 0), 0.0), ((255, 235, 215), 0.3)] + [(c, 0.75) for c in FINGER_RGB] + [(c, 1.0) for c in FINGER_RGB]
 HAND_WEIGHT = np.array([0, 0.6] + [1.5] * 5 + [1.8] * 5, np.float32)  # fingers beat palm, tips beat segments
+# One-color output: neighbouring fingers alternate between two levels so they stay apart without hue.
+HAND_LEVEL = np.array([0, 0.3] + [0.75, 0.5, 0.75, 0.5, 0.75] + [1.0, 0.8, 1.0, 0.8, 1.0], np.float32)
 
 # Body parts: each LED tile shows one part, so a hand in front of the face stays a hand.
 PARTS = ["head", "hand", "arm", "torso", "leg"]
@@ -77,6 +82,9 @@ PART_COLOR = np.array([  # RGB
     (190, 110, 255),  # legs: violet
 ], np.float32)
 PART_WEIGHT = np.array([1.3, 2.0, 1.2, 1.0, 1.0], np.float32)  # a tile partly covered by a hand goes to the hand
+# One-color output: parts differ by brightness instead of hue (values are perceptual, gamma comes later).
+PART_LEVEL = np.array([0.7, 1.0, 0.45, 0.28, 0.2], np.float32)  # head, hand, arm, torso, leg
+DEFAULT_COLOR = (255, 200, 140)  # warm white
 PART_BONES = {  # pose landmark segments that belong to each part
     HEAD: [(7, 8), (0, 7), (0, 8)],
     HAND: [(15, 17), (15, 19), (15, 21), (17, 19), (16, 18), (16, 20), (16, 22), (18, 20)],
@@ -162,6 +170,29 @@ class Tracker:
 
 # --------------------------------------------------------------------------- zones
 
+def body_blob(person, landmarks, work=160):
+    """The part of the person mask that is actually you: the largest blob plus any blob a visible pose
+    point falls in. Bright ceilings and windows sometimes segment as 'person' and used to drag the
+    framing box around."""
+    h, w = person.shape
+    sc = work / max(h, w)
+    small = cv2.resize(person.astype(np.uint8), (max(1, int(w * sc)), max(1, int(h * sc))),
+                       interpolation=cv2.INTER_NEAREST)
+    n, comp, stats, _ = cv2.connectedComponentsWithStats(small, connectivity=8)
+    if n <= 2:
+        return person
+    keep = np.zeros(n, bool)
+    keep[1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])] = True
+    if landmarks is not None:
+        sh, sw = small.shape
+        for lm in landmarks:
+            if (lm.visibility or 0) > 0.5 and 0 <= lm.x < 1 and 0 <= lm.y < 1:
+                keep[comp[int(lm.y * sh), int(lm.x * sw)]] = True
+    keep[0] = False
+    big = cv2.resize(keep[comp].astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+    return person & big
+
+
 def body_metrics(landmarks, mask, aspect):
     """Distance cues that do not depend on camera height or which way you face.
 
@@ -175,7 +206,9 @@ def body_metrics(landmarks, mask, aspect):
         person = mask > 0.5
         m["mask_area"] = float(person.mean())
         if m["mask_area"] > 0.01:
-            ys, xs = np.nonzero(person)
+            ys, xs = np.nonzero(body_blob(person, landmarks))
+            if len(xs) == 0:
+                ys, xs = np.nonzero(person)
             h, w = mask.shape
             m["bbox"] = (np.percentile(xs, 2) / w, np.percentile(ys, 2) / h,
                          np.percentile(xs, 98) / w, np.percentile(ys, 98) / h)
@@ -274,14 +307,22 @@ def target_box(zone, m, landmarks, ginfo, W, H, margin):
 class Framer:
     """Eases the crop box toward its target so zooming feels like a camera move, not a jump."""
 
-    def __init__(self, W, H, speed):
+    def __init__(self, W, H, speed, deadband=0.06):
         self.default = (W / 2, H / 2, float(H))  # centered square, same as no framing
         self.box = self.default
+        self.goal = self.default
         self.speed = speed
+        self.deadband = deadband
 
     def update(self, target):
         tgt = target or self.default
-        self.box = tuple(b + (t - b) * self.speed for b, t in zip(self.box, tgt))
+        # Small target changes (breathing, a hand drifting in and out of the box) are ignored, so the whole
+        # image does not slide around; the box only moves once you have really moved.
+        gx, gy, gs = self.goal
+        tx, ty, ts = tgt
+        if np.hypot(tx - gx, ty - gy) / gs > self.deadband or abs(ts - gs) / gs > 1.5 * self.deadband:
+            self.goal = tgt
+        self.box = tuple(b + (g - b) * self.speed for b, g in zip(self.box, self.goal))
         return self.box
 
 
@@ -391,7 +432,7 @@ class PartMapper:
                 d[part] = np.minimum(d[part], dist)
         return d
 
-    def __call__(self, frame_rgb, box, landmarks, ginfo, W, H, ts):
+    def __call__(self, frame_rgb, box, landmarks, ginfo, W, H, ts, person=None):
         img = np.ascontiguousarray(crop(frame_rgb, box, 256))
         res = self.seg.segment_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=img), ts)
         conf = np.stack([cv2.resize(m.numpy_view().squeeze(), (self.S, self.S), interpolation=cv2.INTER_AREA)
@@ -413,29 +454,67 @@ class PartMapper:
             lab[skin], lab[cloth] = HAND, TORSO
         lab = lab.reshape(self.S, self.S)
 
+        hull = np.zeros((self.S, self.S), np.uint8)
         if ginfo and ginfo.get("hand"):  # the hand model is the best evidence of where a hand is
             pts = np.array([self._to_box(l.x, l.y, box, W, H) for l in ginfo["landmarks"]], np.int32)
-            hull = np.zeros((self.S, self.S), np.uint8)
             cv2.fillConvexPoly(hull, cv2.convexHull(pts), 1)
             hull = cv2.dilate(hull, np.ones((3, 3), np.uint8))
-            lab[(hull > 0) & (lab >= 0)] = HAND
+        lab = self._keep_body(lab, d, hull, box, person)
+        lab[(hull > 0) & (lab >= 0)] = HAND
         self.labels = lab
         return lab
+
+    def _keep_body(self, lab, d, hull, box, person):
+        """Drop labeled patches that are not part of you: a bright ceiling or window read as skin or clothes.
+        Keeps pixels the full-frame person mask agrees with, then only blobs that touch the skeleton,
+        the detected hand, or are the largest blob."""
+        fg = lab >= 0
+        if person is not None:
+            fg &= cv2.resize(crop(person, box, 256), (self.S, self.S), interpolation=cv2.INTER_AREA) > 0.4
+        fg |= (hull > 0) & (lab >= 0)
+        n, comp, stats, _ = cv2.connectedComponentsWithStats(fg.astype(np.uint8), connectivity=8)
+        if n <= 1:
+            return np.where(fg, lab, -1).astype(np.int8)
+        near = (d.min(0) < 0.06 * self.S).reshape(self.S, self.S) | (hull > 0)
+        keep = np.zeros(n, bool)
+        keep[1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])] = True
+        keep[np.unique(comp[near & fg])] = True
+        keep[0] = False
+        return np.where(keep[comp], lab, -1).astype(np.int8)
 
     def close(self):
         self.seg.close()
 
 
-def map_parts(lab):
+class PartGrid:
     """Part labels -> 15x15 RGB. Each tile takes its dominant part; tiles split between parts dim,
-    which draws a dark seam between, say, a hand and the face behind it."""
-    cov = np.stack([to_grid((lab == k).astype(np.float32)) for k in range(len(PARTS))], -1)  # share per tile
-    total = cov.sum(-1)
-    winner = (cov * PART_WEIGHT).argmax(-1)
-    share = np.take_along_axis(cov, winner[..., None], -1)[..., 0] / np.maximum(total, 1e-6)
-    bright = np.clip((total - 0.15) / 0.6, 0, 1)
-    bright = np.where(share < 0.55, bright * 0.45, bright)
-    return PART_COLOR[winner] * bright[..., None]
+    which draws a dark seam between, say, a hand and the face behind it.
+
+    A tile keeps its previous part unless another part beats it by `stick` (edge tiles otherwise flip
+    every frame as the segmentation wobbles). With `mono` set to an RGB color, every part is drawn in
+    that one color and told apart by brightness (PART_LEVEL)."""
+
+    def __init__(self, stick=1.3):
+        self.stick = stick
+        self.winner = None
+
+    def __call__(self, lab, mono=None):
+        cov = np.stack([to_grid((lab == k).astype(np.float32)) for k in range(len(PARTS))], -1)  # share per tile
+        total = cov.sum(-1)
+        score = cov * PART_WEIGHT
+        if self.winner is not None and self.stick > 1:
+            prev = self.winner[..., None]
+            idx = np.maximum(prev, 0)
+            boosted = np.take_along_axis(score, idx, -1) * np.where(prev >= 0, self.stick, 1.0)
+            np.put_along_axis(score, idx, boosted, -1)
+        winner = score.argmax(-1)
+        share = np.take_along_axis(cov, winner[..., None], -1)[..., 0] / np.maximum(total, 1e-6)
+        bright = np.clip((total - 0.15) / 0.6, 0, 1)
+        bright = np.where(share < 0.55, bright * 0.45, bright)
+        self.winner = np.where(bright > 0, winner, -1)
+        if mono is not None:
+            return (PART_LEVEL[winner] * bright)[..., None] * mono
+        return PART_COLOR[winner] * bright[..., None]
 
 
 class HandSmoother:
@@ -484,7 +563,7 @@ def finger_extension(pts):
     return np.array(ext, np.float32)
 
 
-def map_hand(pts, box, size=300):
+def map_hand(pts, box, size=300, mono=None):
     """Hand points -> 15x15 RGB: dim palm, one colored line per finger, bright fingertips.
     Each tile takes its dominant label so neighbouring fingers stay separate colors."""
     cx, cy, bs = box
@@ -503,9 +582,10 @@ def map_hand(pts, box, size=300):
     rgb = np.array([c for c, _ in HAND_LABELS], np.float32)[winner]
     ext = finger_extension(pts)
     fac = np.concatenate([[1.0, 1.0], 0.25 + 0.75 * ext, 0.25 + 0.75 * ext]).astype(np.float32)  # folded = dim
-    gain = (np.array([b for _, b in HAND_LABELS], np.float32) * fac)[winner]
+    base = HAND_LEVEL if mono is not None else np.array([b for _, b in HAND_LABELS], np.float32)
+    gain = (base * fac)[winner]
     bright = np.clip(win_cov / 0.25, 0, 1) * gain  # a quarter of a tile covered is enough to light it
-    return rgb * bright[..., None]
+    return bright[..., None] * (mono if mono is not None else rgb)
 
 
 # --------------------------------------------------------------------------- preview drawing
@@ -750,6 +830,13 @@ def main():
     ap.add_argument("--sim-args", default="", help='extra sim.py options, e.g. "--gap-mm 30 --origin top-right"')
     ap.add_argument("--baud", type=int, default=500000)
     ap.add_argument("--brightness", type=float, default=0.6, help="0..1, also limits power draw")
+    ap.add_argument("--color", default=",".join(map(str, DEFAULT_COLOR)),
+                    help="R,G,B of the one panel color; parts and fingers differ by brightness (c toggles)")
+    ap.add_argument("--multicolor", action="store_true", help="start with a color per part instead (c toggles)")
+    ap.add_argument("--stick", type=float, default=1.3,
+                    help="how much another part must beat a tile's current part to take it over (1 = off)")
+    ap.add_argument("--frame-deadband", type=float, default=0.06,
+                    help="framing ignores target moves smaller than this share of the box")
     ap.add_argument("--rotate", type=int, choices=[0, 90, 180, 270], default=0, help="panel orientation fix")
     ap.add_argument("--flipx", action="store_true", help="panel orientation fix")
     ap.add_argument("--no-serpentine", action="store_true", help="every row starts on the left")
@@ -789,6 +876,9 @@ def main():
     tracker = Tracker(use_gestures=not args.no_gestures)
     motion = MotionMapper()
     parts = PartMapper()
+    part_grid = PartGrid(args.stick)
+    mono_color = np.array([float(v) for v in args.color.split(",")], np.float32)
+    mono = not args.multicolor
     hand_s = HandSmoother()
     hand_pts = None
     sim_proc = None
@@ -830,7 +920,7 @@ def main():
             frame = np.ascontiguousarray(frame)
             H, W = frame.shape[:2]
             if framer is None:
-                framer = Framer(W, H, args.frame_speed)
+                framer = Framer(W, H, args.frame_speed, args.frame_deadband)
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             t_now = time.monotonic()
 
@@ -895,13 +985,14 @@ def main():
             if mode != "parts":
                 part_labels = None
             if mode == "hand":
-                rgbf = map_hand(hand_pts, box) if hand_pts is not None else np.zeros((N, N, 3), np.float32)
+                rgbf = (map_hand(hand_pts, box, mono=mono_color if mono else None) if hand_pts is not None
+                        else np.zeros((N, N, 3), np.float32))
             elif zone is None:
                 rgbf = np.zeros((N, N, 3), np.float32)  # nobody there: fade out
             elif mode == "parts":
                 if part_labels is None or count % args.parts_every == 0:
-                    part_labels = parts(rgb, box, landmarks, ginfo, W, H, tracker._ts())
-                rgbf = map_parts(part_labels)
+                    part_labels = parts(rgb, box, landmarks, ginfo, W, H, tracker._ts(), person=mask)
+                rgbf = part_grid(part_labels, mono_color if mono else None)
             else:
                 if mode == "silhouette":
                     level = map_silhouette(crop(mask, box, 150))
@@ -909,7 +1000,7 @@ def main():
                     level = map_skeleton(landmarks, box, W, H)
                 else:
                     level = motion_level
-                rgbf = level[..., None] * np.array(MODE_COLOR[mode], np.float32)
+                rgbf = level[..., None] * (mono_color if mono else np.array(MODE_COLOR[mode], np.float32))
             if mode == "motion":
                 smooth = rgbf
             elif mode == "hand":  # points are already smoothed; keep fingers crisp
@@ -944,7 +1035,8 @@ def main():
                 gtxt = "ready"
             status = (f"zone {zone or 'nobody'}  |  {mode}{' (override)' if override else ''}  |  "
                       f"gestures: {gtxt}  |  size {metrics['scale']:.2f}  |  "
-                      f"framing {'on' if framing else 'off'}  |  {fps:4.1f} fps")
+                      f"framing {'on' if framing else 'off'}  |  {'one color' if mono else 'multicolor'}  |  "
+                      f"{fps:4.1f} fps")
             if leds:
                 status += f"  |  serial {leds.frames}"
             width = view.shape[1] + panel.shape[1]
@@ -985,6 +1077,8 @@ def main():
                     override = MODES[k - ord("1")]
                     if override == "hand":
                         hand_s.last_seen = time.monotonic()
+                if k == ord("c"):
+                    mono = not mono
                 if k == ord("f"):
                     framing = not framing
                 if k == ord("m"):
