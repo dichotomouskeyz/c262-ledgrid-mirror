@@ -4,6 +4,8 @@ Run:
     .venv/bin/python ledgrid.py                      # MacBook camera, preview only
     .venv/bin/python ledgrid.py --camera 1           # another camera (C270, iPhone, ...)
     .venv/bin/python ledgrid.py --port /dev/cu.usbmodem1101   # also drive the Arduino
+    .venv/bin/python ledgrid.py --profile c270 --port auto   # find the C270 and the Arduino on their own
+    .venv/bin/python ledgrid.py --profile c270 --check-hardware   # see what was found, flash red/green/blue
 
 Distance zones (from shoulder width and which body parts are in view):
     close  seated or near the camera   frames head, shoulders and raised hands   gestures on
@@ -44,8 +46,10 @@ N = 15  # grid size
 # at the same distance. The macbook numbers are tuned live; the c270 numbers are scaled from the
 # lens difference (about 1.45x) and still need a check once the camera is plugged in.
 CAMERA_PROFILES = {
-    "macbook": {"match": ["MacBook", "FaceTime", "Built-in"], "close_shoulders": 0.30, "full_shoulders": 0.12},
-    "c270": {"match": ["C270", "Logitech", "USB"], "close_shoulders": 0.44, "full_shoulders": 0.18},
+    "macbook": {"match": ["MacBook", "FaceTime", "Built-in"], "size": (1920, 1080),
+                "close_shoulders": 0.30, "full_shoulders": 0.12},
+    # The C270 tops out at 1280x720, which tells it apart from the 1080p built-in and iPhone cameras.
+    "c270": {"match": ["C270", "Logitech", "USB"], "size": (1280, 720), "close_shoulders": 0.44, "full_shoulders": 0.18},
 }
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODELS = os.path.join(HERE, "models")
@@ -715,17 +719,23 @@ class LedSerial:
 
     def __init__(self, port, baud, gamma=2.2):
         import serial
+        self.port = port
         self.ser = serial.serial_for_url(port, baudrate=baud, timeout=0)
         self.lut = (np.linspace(0, 1, 256) ** gamma * 255).round().astype(np.uint8)
         self.ready = False
         self.sent_at = 0.0
         self.boot = time.monotonic()
         self.frames = 0
+        self.saw_boot = False   # got the firmware's 'R'
+        self.last_reply = None  # time of the last 'R' or 'K'
 
     def poll(self):
         data = self.ser.read(self.ser.in_waiting or 1)
+        if b"R" in data:
+            self.saw_boot = True
         if b"R" in data or b"K" in data:
             self.ready = True
+            self.last_reply = time.monotonic()
         # Uno resets when the port opens; if its 'R' was missed, try anyway after 2.5 s.
         # If an ack goes missing, resend after 250 ms instead of stalling.
         now = time.monotonic()
@@ -743,10 +753,52 @@ class LedSerial:
         self.frames += 1
         return True
 
+    def wait_reply(self, timeout):
+        """Wait for the next 'R' or 'K'. True if one came."""
+        t0, before = time.monotonic(), self.last_reply
+        while time.monotonic() - t0 < timeout:
+            self.poll()
+            if self.last_reply != before:
+                return True
+            time.sleep(0.01)
+        return False
+
+    def status(self):
+        now = time.monotonic()
+        if self.last_reply is not None and now - self.last_reply < 1.5:
+            return f"connected {os.path.basename(self.port)}"
+        if self.last_reply is None and now - self.boot < 2.5:
+            return f"waiting for board {os.path.basename(self.port)}"
+        return f"no reply from {os.path.basename(self.port)}"
+
     def close(self):
-        self.ser.write(self.HEADER + bytes(N * N * 3) + bytes([0]))  # blank the panel
-        self.ser.flush()
+        try:
+            self.ser.write(self.HEADER + bytes(N * N * 3) + bytes([0]))  # blank the panel
+            self.ser.flush()
+        except Exception:
+            pass
         self.ser.close()
+
+
+def find_arduino_ports():
+    """USB serial ports an Arduino shows up as (Uno/Nano Every: usbmodem; clones with CH340: usbserial)."""
+    import glob
+    pats = ["/dev/cu.usbmodem*", "/dev/cu.usbserial*", "/dev/cu.wchusbserial*", "/dev/ttyACM*", "/dev/ttyUSB*"]
+    return sorted(p for pat in pats for p in glob.glob(pat))
+
+
+def open_arduino(port, baud):
+    """--port auto picks the first Arduino-looking port; returns None if there is none (yet)."""
+    if port == "auto":
+        ports = find_arduino_ports()
+        if not ports:
+            return None
+        port = ports[0]
+    try:
+        return LedSerial(port, baud)
+    except Exception as e:
+        print(f"could not open {port}: {e}", flush=True)
+        return None
 
 
 # --------------------------------------------------------------------------- main loop
@@ -776,22 +828,114 @@ def list_cameras():
     """Camera names in the order OpenCV's AVFoundation backend numbers them."""
     try:
         import AVFoundation as AVF
-        # OpenCV's backend indexes [AVCaptureDevice devicesWithMediaType:], so use that same (deprecated)
-        # call rather than a discovery session, whose order can differ once an external camera is plugged in.
-        return [str(d.localizedName()) for d in AVF.AVCaptureDevice.devicesWithMediaType_(AVF.AVMediaTypeVideo)]
+        # OpenCV 5's AVFoundation backend numbers video and muxed devices sorted by uniqueID, not in the
+        # system's order. With a C270 plugged in that puts it at index 0 ahead of the built-in camera
+        # (checked 2026-12-07: system order MacBook, C270, iPhone; OpenCV order C270, MacBook, iPhone).
+        devs = (list(AVF.AVCaptureDevice.devicesWithMediaType_(AVF.AVMediaTypeVideo))
+                + list(AVF.AVCaptureDevice.devicesWithMediaType_(AVF.AVMediaTypeMuxed)))
+        return [str(d.localizedName()) for d in sorted(devs, key=lambda d: str(d.uniqueID()))]
     except Exception:
         return []
 
 
-def resolve_profile(name):
-    """Pick the camera index whose name matches the profile, so iPhone Continuity Camera is skipped."""
+def probe_camera(index, timeout=2.0):
+    """Open a camera at its largest size and return (width, height, mean brightness), or None."""
+    cap = cv2.VideoCapture(int(index), cv2.CAP_AVFOUNDATION)
+    if not cap.isOpened():
+        return None
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
+    frame, t0 = None, time.monotonic()
+    while time.monotonic() - t0 < timeout:  # first frames can be black while the sensor warms up
+        ok, f = cap.read()
+        if ok:
+            frame = f
+            if time.monotonic() - t0 > 0.6:
+                break
+    cap.release()
+    if frame is None:
+        return None
+    return frame.shape[1], frame.shape[0], float(frame.mean())
+
+
+def resolve_profile(name, probe=True):
+    """Find the profile's camera: name match in OpenCV's numbering, confirmed by opening it and checking its
+    native size. If the names mislead, every camera is probed and the one with the profile's size wins.
+    Returns (index, description, probe result or None)."""
     prof = CAMERA_PROFILES[name]
     names = list_cameras()
-    for i, cam in enumerate(names):
-        if any(m.lower() in cam.lower() for m in prof["match"]):
-            return str(i), cam
-    raise SystemExit(f"No camera matching profile {name!r}. Cameras found: {names or 'none'}. "
+    named = [i for i, cam in enumerate(names) if any(m.lower() in cam.lower() for m in prof["match"])]
+    if not probe:
+        if named:
+            return str(named[0]), names[named[0]], None
+        raise SystemExit(f"No camera matching profile {name!r}. Cameras found: {names or 'none'}. "
+                         "Plug it in, or pass --camera with an index.")
+    ensure_camera_permission()
+    want = tuple(prof["size"])
+    seen = {}
+    others = [i for i in range(max(len(names), 3)) if i not in named]
+    for i in named + others:
+        got = probe_camera(i)
+        seen[i] = got
+        if got and got[:2] == want:
+            label = names[i] if i < len(names) else f"camera {i}"
+            if i not in named:
+                label += " (found by its size, not its name)"
+            return str(i), label, got
+    found = ", ".join(f"{i}: {names[i] if i < len(names) else '?'} {g[0]}x{g[1]}" if g else f"{i}: no picture"
+                      for i, g in seen.items())
+    if named:  # right name, unexpected size (another model or macOS setting): trust the name
+        i = named[0]
+        size = f"{seen[i][0]}x{seen[i][1]}" if seen[i] else "not giving a picture"
+        print(f"warning: {names[i]} is {size}, expected {want[0]}x{want[1]}; using it anyway", flush=True)
+        return str(i), names[i], seen[i]
+    raise SystemExit(f"No camera for profile {name!r} ({want[0]}x{want[1]}). Found {found or 'none'}. "
                      "Plug it in, or pass --camera with an index.")
+
+
+def check_hardware(args):
+    """--check-hardware: say which camera and Arduino port would be used, then flash red, green, blue."""
+    cam_ok = led_ok = True
+    print("camera")
+    if args.camera is not None:
+        got = probe_camera(args.camera) if str(args.camera).isdigit() else None
+        idx, label = args.camera, "(--camera)"
+    else:
+        idx, label, got = resolve_profile(args.profile)
+    if got:
+        print(f"  {args.profile}: index {idx} {label}, {got[0]}x{got[1]}, mean brightness {got[2]:.0f}")
+        if got[2] < 25:
+            print("  the picture is nearly black: lens cover on, or too dark")
+    else:
+        print(f"  index {idx} {label}: no picture")
+        cam_ok = False
+
+    print("arduino")
+    ports = find_arduino_ports()
+    port = ports[0] if args.port in (None, "auto") and ports else args.port
+    if port in (None, "auto"):
+        print("  no Arduino port found (looked for /dev/cu.usbmodem*, /dev/cu.usbserial*). Plug it in over USB,\n"
+              "  and close the Arduino IDE Serial Monitor if it is open.")
+        return 1
+    if len(ports) > 1 and args.port in (None, "auto"):
+        print(f"  several ports {ports}; using {port} (pass --port to pick another)")
+    leds = LedSerial(port, args.baud)
+    booted = leds.wait_reply(4.0)  # opening the port resets an Uno; the sketch says 'R' after its self-test
+    print(f"  {port}: " + ("firmware said ready" if booted else
+                             "no 'R' yet (fine if the frames below get replies; some boards do not reset on connect)"))
+    level = int(255 * min(args.brightness, 0.2))
+    for name, rgb in (("red", (level, 0, 0)), ("green", (0, level, 0)), ("blue", (0, 0, level))):
+        leds.ready = True
+        leds.send(np.tile(np.uint8(rgb), (N * N, 1)))
+        acked = leds.wait_reply(1.0)
+        print(f"  {name:5s} frame " + ("shown (board replied)" if acked else "sent, no reply"))
+        led_ok &= acked
+        time.sleep(0.7)
+    leds.close()
+    if not led_ok:
+        print("  no replies: check the sketch is uploaded, --baud matches it (500000), and the Serial Monitor is closed")
+    print("all good" if cam_ok and led_ok else "see above")
+    return 0 if cam_ok and led_ok else 1
 
 
 def open_source(src):
@@ -824,7 +968,10 @@ def main():
     ap.add_argument("--profile", choices=list(CAMERA_PROFILES), default="macbook",
                     help="camera profile: picks the device by name and its zone thresholds")
     ap.add_argument("--camera", help="override: camera index, or a video file path")
-    ap.add_argument("--port", help="Arduino serial port, e.g. /dev/cu.usbmodem1101")
+    ap.add_argument("--port", help="Arduino serial port, e.g. /dev/cu.usbmodem1101, or 'auto' to find it "
+                    "(and keep looking if it is not plugged in yet)")
+    ap.add_argument("--check-hardware", action="store_true",
+                    help="print the camera and Arduino port that would be used, flash red/green/blue, and exit")
     ap.add_argument("--sim", action="store_true",
                     help="drive the true-size panel simulator (sim.py) through a virtual serial port")
     ap.add_argument("--sim-args", default="", help='extra sim.py options, e.g. "--gap-mm 30 --origin top-right"')
@@ -868,9 +1015,12 @@ def main():
         args.close_shoulders = prof["close_shoulders"]
     if args.full_shoulders is None:
         args.full_shoulders = prof["full_shoulders"]
+    if args.check_hardware:
+        sys.exit(check_hardware(args))
     if args.camera is None:
-        args.camera, cam_name = resolve_profile(args.profile)
-        print(f"profile {args.profile}: using camera {args.camera} ({cam_name})", flush=True)
+        args.camera, cam_name, got = resolve_profile(args.profile)
+        size = f", {got[0]}x{got[1]}" if got else ""
+        print(f"profile {args.profile}: using camera {args.camera} ({cam_name}{size})", flush=True)
 
     cap = open_source(args.camera)
     tracker = Tracker(use_gestures=not args.no_gestures)
@@ -888,7 +1038,12 @@ def main():
         args.port = sim_proc.stdout.readline().strip()
         args.baud = 115200  # virtual ports reject 500000; sim.py paces frames like the real link instead
         print(f"simulator on {args.port}", flush=True)
-    leds = LedSerial(args.port, args.baud) if args.port else None
+    leds = open_arduino(args.port, args.baud) if args.port else None
+    if leds:
+        print(f"LEDs on {leds.port}", flush=True)
+    elif args.port == "auto":
+        print("no Arduino yet; will keep looking", flush=True)
+    last_scan = time.monotonic()
     zone_steady = Steady(args.zone_window, 0.7)
     framer = None
     framing = not args.no_framing
@@ -1010,8 +1165,21 @@ def main():
             grid = (smooth * args.brightness).clip(0, 255).astype(np.uint8)
 
             # 3. serial
+            if args.port == "auto" and leds is None and t_now - last_scan > 2.0:  # plugged in later
+                last_scan = t_now
+                leds = open_arduino("auto", args.baud)
+                if leds:
+                    print(f"LEDs on {leds.port}", flush=True)
             if leds:
-                leds.send(led_order(grid, not args.no_serpentine, args.rotate, args.flipx))
+                try:
+                    leds.send(led_order(grid, not args.no_serpentine, args.rotate, args.flipx))
+                except Exception as e:  # unplugged: keep the preview running, look for it again
+                    print(f"lost {leds.port}: {e}", flush=True)
+                    try:
+                        leds.ser.close()
+                    except Exception:
+                        pass
+                    leds = None
 
             # 4. preview
             now = time.monotonic()
@@ -1038,7 +1206,9 @@ def main():
                       f"framing {'on' if framing else 'off'}  |  {'one color' if mono else 'multicolor'}  |  "
                       f"{fps:4.1f} fps")
             if leds:
-                status += f"  |  serial {leds.frames}"
+                status += f"  |  arduino: {leds.status()}, {leds.frames} frames"
+            elif args.port == "auto":
+                status += "  |  arduino: not found"
             width = view.shape[1] + panel.shape[1]
             bar = np.zeros((36, width, 3), np.uint8)
             cv2.putText(bar, status, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (220, 220, 220), 1, cv2.LINE_AA)

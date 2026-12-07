@@ -14,8 +14,11 @@ python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```bash
 ./run_preview.command macbook      # built-in camera
 ./run_preview.command c270         # Logitech C270
-./run_preview.command c270 --port /dev/cu.usbmodemXXXX   # also drive the Arduino
+./run_preview.command c270 --port auto                   # also drive the Arduino (found on its own)
+./run_preview.command c270 --check-hardware              # show the camera and port found, flash red/green/blue
 ```
+
+Wiring, firmware upload and first hardware test: [HARDWARE.md](HARDWARE.md).
 
 Keys: 1 silhouette, 2 skeleton, 3 motion, 4 parts, 5 hand, f framing, g gestures, m mirror, r record, q quit.
 
