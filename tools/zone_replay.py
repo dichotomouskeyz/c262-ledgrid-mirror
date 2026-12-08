@@ -15,9 +15,9 @@ import types
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 
-import cv2  # noqa: E402
-import numpy as np  # noqa: E402
-import ledgrid as L  # noqa: E402
+import cv2
+import numpy as np
+import ledgrid as L
 
 
 def main():

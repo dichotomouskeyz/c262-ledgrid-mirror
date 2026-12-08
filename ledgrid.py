@@ -39,57 +39,47 @@ import mediapipe as mp
 from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python import vision
 
-N = 15  # grid size
+N = 15
 
-# Camera profiles: which device to open and zone thresholds tuned for its field of view.
-# Shoulder width is measured as a share of frame width, so a narrower lens makes you look wider
-# at the same distance. The macbook numbers are tuned live; the c270 numbers are scaled from the
-# lens difference (about 1.45x) and still need a check once the camera is plugged in.
 CAMERA_PROFILES = {
     "macbook": {"match": ["MacBook", "FaceTime", "Built-in"], "size": (1920, 1080),
                 "close_shoulders": 0.30, "full_shoulders": 0.12},
-    # The C270 tops out at 1280x720, which tells it apart from the 1080p built-in and iPhone cameras.
     "c270": {"match": ["C270", "Logitech", "USB"], "size": (1280, 720), "close_shoulders": 0.44, "full_shoulders": 0.18},
 }
 HERE = os.path.dirname(os.path.abspath(__file__))
 MODELS = os.path.join(HERE, "models")
 
 MODES = ["silhouette", "skeleton", "motion", "parts", "hand"]
-MODE_COLOR = {  # RGB, before brightness and gamma
+MODE_COLOR = {
     "silhouette": (255, 190, 110),
     "skeleton": (110, 170, 255),
     "motion": (255, 255, 255),
 }
 ZONES = ["close", "upper", "full"]
 DEFAULT_ZONE_MODES = "close=parts,upper=parts,full=parts"
-GESTURE_ZONES = {"close", "upper"}  # the recording showed hands unreadable / false readings in full view
+GESTURE_ZONES = {"close", "upper"}
 GESTURE_TO_MODE = {"Open_Palm": "parts", "Victory": "skeleton", "Pointing_Up": "motion", "Closed_Fist": "hand"}
 
-# Hand mode: the grid zooms onto one hand and draws each finger as its own one-LED-wide line.
-FINGERS = [(1, 2, 3, 4), (5, 6, 7, 8), (9, 10, 11, 12), (13, 14, 15, 16), (17, 18, 19, 20)]  # thumb..pinky
+FINGERS = [(1, 2, 3, 4), (5, 6, 7, 8), (9, 10, 11, 12), (13, 14, 15, 16), (17, 18, 19, 20)]
 PALM = (0, 1, 5, 9, 13, 17)
-# label -> (RGB, brightness). 1 palm, 2-6 finger segments, 7-11 fingertips.
 FINGER_RGB = [(255, 110, 60), (255, 220, 60), (90, 255, 120), (60, 210, 255), (200, 120, 255)]
 HAND_LABELS = [((0, 0, 0), 0.0), ((255, 235, 215), 0.3)] + [(c, 0.75) for c in FINGER_RGB] + [(c, 1.0) for c in FINGER_RGB]
-HAND_WEIGHT = np.array([0, 0.6] + [1.5] * 5 + [1.8] * 5, np.float32)  # fingers beat palm, tips beat segments
-# One-color output: neighbouring fingers alternate between two levels so they stay apart without hue.
+HAND_WEIGHT = np.array([0, 0.6] + [1.5] * 5 + [1.8] * 5, np.float32)
 HAND_LEVEL = np.array([0, 0.3] + [0.75, 0.5, 0.75, 0.5, 0.75] + [1.0, 0.8, 1.0, 0.8, 1.0], np.float32)
 
-# Body parts: each LED tile shows one part, so a hand in front of the face stays a hand.
 PARTS = ["head", "hand", "arm", "torso", "leg"]
 HEAD, HAND, ARM, TORSO, LEG = range(5)
-PART_COLOR = np.array([  # RGB
-    (255, 205, 150),  # head: warm white
-    (80, 255, 170),   # hands: green, they carry the gestures so they stand out
-    (255, 140, 70),   # arms: orange
-    (110, 140, 255),  # torso: blue
-    (190, 110, 255),  # legs: violet
+PART_COLOR = np.array([
+    (255, 205, 150),
+    (80, 255, 170),
+    (255, 140, 70),
+    (110, 140, 255),
+    (190, 110, 255),
 ], np.float32)
-PART_WEIGHT = np.array([1.3, 2.0, 1.2, 1.0, 1.0], np.float32)  # a tile partly covered by a hand goes to the hand
-# One-color output: parts differ by brightness instead of hue (values are perceptual, gamma comes later).
-PART_LEVEL = np.array([0.7, 1.0, 0.45, 0.28, 0.2], np.float32)  # head, hand, arm, torso, leg
-DEFAULT_COLOR = (255, 200, 140)  # warm white
-PART_BONES = {  # pose landmark segments that belong to each part
+PART_WEIGHT = np.array([1.3, 2.0, 1.2, 1.0, 1.0], np.float32)
+PART_LEVEL = np.array([0.7, 1.0, 0.45, 0.28, 0.2], np.float32)
+DEFAULT_COLOR = (255, 200, 140)
+PART_BONES = {
     HEAD: [(7, 8), (0, 7), (0, 8)],
     HAND: [(15, 17), (15, 19), (15, 21), (17, 19), (16, 18), (16, 20), (16, 22), (18, 20)],
     ARM: [(11, 13), (13, 15), (12, 14), (14, 16)],
@@ -98,17 +88,13 @@ PART_BONES = {  # pose landmark segments that belong to each part
 }
 SEG_HAIR, SEG_BODY_SKIN, SEG_FACE_SKIN, SEG_CLOTHES, SEG_OTHER = 1, 2, 3, 4, 5
 POSE_EDGES = [(c.start, c.end) for c in vision.PoseLandmarksConnections.POSE_LANDMARKS]
-FACE_POINTS = range(0, 11)  # nose, eyes, ears, mouth
+FACE_POINTS = range(0, 11)
 HAND_EDGES = [(c.start, c.end) for c in vision.HandLandmarksConnections.HAND_CONNECTIONS]
 L_SHOULDER, R_SHOULDER, L_HIP, R_HIP = 11, 12, 23, 24
 KNEES, ANKLES = (25, 26), (27, 28)
 NOSE = 0
-# Nose-to-shoulder-midpoint distance is 0.61x shoulder width when facing the camera (median of 241 frontal
-# frames, IQR 0.58-0.64, recording 2026-12-06 15:27). Unlike shoulder width it barely shrinks when you turn.
 NECK_TO_SHOULDERS = 1 / 0.61
 
-
-# --------------------------------------------------------------------------- tracking
 
 class Tracker:
     """Wraps the three MediaPipe tasks in VIDEO mode."""
@@ -132,13 +118,13 @@ class Tracker:
 
     def _ts(self):
         ts = int((time.monotonic() - self.t0) * 1000)
-        ts = max(ts, self.last_ts + 1)  # MediaPipe needs strictly increasing timestamps
+        ts = max(ts, self.last_ts + 1)
         self.last_ts = ts
         return ts
 
     def mask(self, rgb):
         res = self.segmenter.segment_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), self._ts())
-        return res.confidence_masks[-1].numpy_view().squeeze().astype(np.float32)  # 1 = person
+        return res.confidence_masks[-1].numpy_view().squeeze().astype(np.float32)
 
     def landmarks(self, rgb):
         res = self.pose.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), self._ts())
@@ -160,7 +146,7 @@ class Tracker:
             "name": top.category_name if top else "",
             "score": float(top.score) if top else 0.0,
             "handed": res.handedness[0][0].category_name if res.handedness and res.handedness[0] else "",
-            "size": float(np.hypot(max(xs) - min(xs), max(ys) - min(ys))),  # bigger = closer to camera
+            "size": float(np.hypot(max(xs) - min(xs), max(ys) - min(ys))),
             "x": float(np.mean(xs)), "y": float(np.mean(ys)),
             "clipped": bool(min(xs) < 0 or min(ys) < 0 or max(xs) > 1 or max(ys) > 1),
             "landmarks": lms,
@@ -171,8 +157,6 @@ class Tracker:
             if t:
                 t.close()
 
-
-# --------------------------------------------------------------------------- zones
 
 def body_blob(person, landmarks, work=160):
     """The part of the person mask that is actually you: the largest blob plus any blob a visible pose
@@ -223,7 +207,7 @@ def body_metrics(landmarks, mask, aspect):
             return (lm.visibility or 0) > 0.5 and 0 <= lm.x <= 1 and 0 <= lm.y <= 1
         if seen(L_SHOULDER) and seen(R_SHOULDER):
             ls, rs = landmarks[L_SHOULDER], landmarks[R_SHOULDER]
-            m["shoulder_w"] = abs(ls.x - rs.x)  # share of frame width
+            m["shoulder_w"] = abs(ls.x - rs.x)
             if seen(NOSE):
                 nose = landmarks[NOSE]
                 m["neck"] = float(np.hypot(nose.x - (ls.x + rs.x) / 2, (nose.y - (ls.y + rs.y) / 2) * aspect))
@@ -244,10 +228,9 @@ def classify_zone(m, args):
             return "close"
         if sc < args.full_shoulders or m["ankles"]:
             return "full"
-        if not m["hips"]:  # seated at a desk, or near enough that the hips are below the frame
+        if not m["hips"]:
             return "close"
         return "upper"
-    # shoulders not found: fall back to how much of the frame the silhouette covers
     a = m["mask_area"]
     return "close" if a > 0.30 else "full" if a < 0.10 else "upper"
 
@@ -270,8 +253,6 @@ class Steady:
         return self.value
 
 
-# --------------------------------------------------------------------------- auto-framing
-
 def target_box(zone, m, landmarks, ginfo, W, H, margin):
     """Square region of the camera frame (cx, cy, size in pixels) that the 15x15 grid should cover."""
     if zone is None or m["bbox"] is None:
@@ -283,14 +264,14 @@ def target_box(zone, m, landmarks, ginfo, W, H, margin):
 
     if zone == "full":
         x0, y0, x1, y1 = bx0, by0, bx1, by1
-    elif zone == "upper":  # head to just below the hips
+    elif zone == "upper":
         x0, y0, x1, y1 = bx0, by0, bx1, by1
         if landmarks is not None and m["hips"]:
             y1 = min(by1, max(px(L_HIP)[1], px(R_HIP)[1]) + 0.1 * (by1 - by0))
-    else:  # close: head, shoulders and any raised hand
+    else:
         if landmarks is not None and m["shoulder_w"]:
             (lx, ly), (rx, ry) = px(L_SHOULDER), px(R_SHOULDER)
-            sw = m["scale"] * W  # turn-proof width, so turning sideways does not shrink the frame
+            sw = m["scale"] * W
             cx = (lx + rx) / 2
             x0, x1, y0, y1 = cx - 1.1 * sw, cx + 1.1 * sw, by0, max(ly, ry) + 0.5 * sw
         else:
@@ -300,9 +281,8 @@ def target_box(zone, m, landmarks, ginfo, W, H, margin):
             xs = [l.x * W for l in ginfo["landmarks"]]
             ys = [l.y * H for l in ginfo["landmarks"]]
             x0, y0, x1, y1 = min(x0, min(xs)), min(y0, min(ys)), max(x1, max(xs)), max(y1, max(ys))
-    size = float(np.clip(max(x1 - x0, y1 - y0) * margin, 0.2 * H, W))  # 0.2*H = max zoom, webcam detail limit
+    size = float(np.clip(max(x1 - x0, y1 - y0) * margin, 0.2 * H, W))
     cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-    # keep the box inside the frame where it fits, so the panel shows no black edges
     cx = float(np.clip(cx, size / 2, W - size / 2)) if size <= W else W / 2
     cy = float(np.clip(cy, size / 2, H - size / 2)) if size <= H else H / 2
     return cx, cy, size
@@ -312,7 +292,7 @@ class Framer:
     """Eases the crop box toward its target so zooming feels like a camera move, not a jump."""
 
     def __init__(self, W, H, speed, deadband=0.06):
-        self.default = (W / 2, H / 2, float(H))  # centered square, same as no framing
+        self.default = (W / 2, H / 2, float(H))
         self.box = self.default
         self.goal = self.default
         self.speed = speed
@@ -320,8 +300,6 @@ class Framer:
 
     def update(self, target):
         tgt = target or self.default
-        # Small target changes (breathing, a hand drifting in and out of the box) are ignored, so the whole
-        # image does not slide around; the box only moves once you have really moved.
         gx, gy, gs = self.goal
         tx, ty, ts = tgt
         if np.hypot(tx - gx, ty - gy) / gs > self.deadband or abs(ts - gs) / gs > 1.5 * self.deadband:
@@ -338,8 +316,6 @@ def crop(img, box, out):
     return cv2.warpAffine(img, M, (out, out), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
 
 
-# --------------------------------------------------------------------------- visual mapping
-
 def to_grid(img):
     """Area-average any single-channel image down to 15x15."""
     return cv2.resize(img, (N, N), interpolation=cv2.INTER_AREA)
@@ -347,7 +323,7 @@ def to_grid(img):
 
 def map_silhouette(mask_crop):
     g = to_grid(mask_crop)
-    return np.clip((g - 0.15) / 0.6, 0, 1)  # contrast: partly covered cells fade, full cells saturate
+    return np.clip((g - 0.15) / 0.6, 0, 1)
 
 
 def map_skeleton(landmarks, box, W, H, size=300):
@@ -360,7 +336,7 @@ def map_skeleton(landmarks, box, W, H, size=300):
     for i, lm in enumerate(landmarks):
         if (lm.visibility or 0) > 0.5:
             pts[i] = (int((lm.x * W - x0) / bs * size), int((lm.y * H - y0) / bs * size))
-    thick = size // N  # about one LED wide after downsampling, at any zoom
+    thick = size // N
     for a, b in POSE_EDGES:
         if a in pts and b in pts and a not in FACE_POINTS and b not in FACE_POINTS:
             cv2.line(canvas, pts[a], pts[b], 1.0, thick, cv2.LINE_AA)
@@ -398,7 +374,7 @@ class PartMapper:
     gesture model, when present, claim their pixels outright.
     """
 
-    S = 64  # label resolution inside the box (about 4x4 labels per LED tile)
+    S = 64
 
     def __init__(self):
         self.seg = vision.ImageSegmenter.create_from_options(vision.ImageSegmenterOptions(
@@ -417,8 +393,6 @@ class PartMapper:
         if landmarks is None:
             return d
         pts = {i: self._to_box(l.x, l.y, box, W, H) for i, l in enumerate(landmarks) if (l.visibility or 0) >= 0.3}
-        # Seated or close: hips are out of view. Estimate them below the shoulders so the torso keeps
-        # its shape instead of the arms claiming the whole chest.
         if L_SHOULDER in pts and R_SHOULDER in pts:
             ls, rs = pts[L_SHOULDER], pts[R_SHOULDER]
             sw = float(np.linalg.norm(ls - rs))
@@ -450,16 +424,16 @@ class PartMapper:
         skin = cls == SEG_BODY_SKIN
         cloth = (cls == SEG_CLOTHES) | (cls == SEG_OTHER)
         if have_pose:
-            skin_parts = np.array([HEAD, HAND, ARM])  # neck, hands, bare arms
+            skin_parts = np.array([HEAD, HAND, ARM])
             lab[skin] = skin_parts[d[skin_parts][:, skin].argmin(0)]
-            cloth_parts = np.array([HEAD, ARM, TORSO, LEG])  # caps and hoods count as head
+            cloth_parts = np.array([HEAD, ARM, TORSO, LEG])
             lab[cloth] = cloth_parts[d[cloth_parts][:, cloth].argmin(0)]
         else:
             lab[skin], lab[cloth] = HAND, TORSO
         lab = lab.reshape(self.S, self.S)
 
         hull = np.zeros((self.S, self.S), np.uint8)
-        if ginfo and ginfo.get("hand"):  # the hand model is the best evidence of where a hand is
+        if ginfo and ginfo.get("hand"):
             pts = np.array([self._to_box(l.x, l.y, box, W, H) for l in ginfo["landmarks"]], np.int32)
             cv2.fillConvexPoly(hull, cv2.convexHull(pts), 1)
             hull = cv2.dilate(hull, np.ones((3, 3), np.uint8))
@@ -503,7 +477,7 @@ class PartGrid:
         self.winner = None
 
     def __call__(self, lab, mono=None):
-        cov = np.stack([to_grid((lab == k).astype(np.float32)) for k in range(len(PARTS))], -1)  # share per tile
+        cov = np.stack([to_grid((lab == k).astype(np.float32)) for k in range(len(PARTS))], -1)
         total = cov.sum(-1)
         score = cov * PART_WEIGHT
         if self.winner is not None and self.stick > 1:
@@ -531,7 +505,7 @@ class HandSmoother:
     def update(self, ginfo, W, H, t):
         if ginfo and ginfo.get("hand"):
             p = np.array([(l.x * W, l.y * H) for l in ginfo["landmarks"]], np.float32)
-            if self.pts is None or np.abs(p - self.pts).max() > 0.25 * W:  # new hand, or a jump: no easing
+            if self.pts is None or np.abs(p - self.pts).max() > 0.25 * W:
                 self.pts = p
             else:
                 self.pts = self.pts + (p - self.pts) * self.alpha
@@ -555,13 +529,13 @@ def hand_box(pts, W, H, margin=1.35):
 
 def finger_extension(pts):
     """0..1 per finger (thumb..pinky): 1 = straight out, 0 = folded. Works at any hand size or angle."""
-    palm = float(np.linalg.norm(pts[9] - pts[0])) + 1e-6  # wrist to middle knuckle
+    palm = float(np.linalg.norm(pts[9] - pts[0])) + 1e-6
     ext = []
     for f, chain in enumerate(FINGERS):
-        if f == 0:  # thumb: how far the tip sits from the index knuckle
+        if f == 0:
             r = np.linalg.norm(pts[4] - pts[5]) / palm
             ext.append(np.clip((r - 0.35) / 0.45, 0, 1))
-        else:  # tip-to-wrist against knuckle-to-wrist: about 1.9 straight, under 1.1 curled
+        else:
             r = np.linalg.norm(pts[chain[-1]] - pts[0]) / (np.linalg.norm(pts[chain[0]] - pts[0]) + 1e-6)
             ext.append(np.clip((r - 1.1) / 0.6, 0, 1))
     return np.array(ext, np.float32)
@@ -573,10 +547,10 @@ def map_hand(pts, box, size=300, mono=None):
     cx, cy, bs = box
     q = ((pts - np.float32([cx - bs / 2, cy - bs / 2])) / bs * size).astype(np.int32)
     lab = np.zeros((size, size), np.uint8)
-    thick = size // N  # one LED wide
+    thick = size // N
     cv2.fillConvexPoly(lab, cv2.convexHull(q[list(PALM)]), 1)
     for f, chain in enumerate(FINGERS):
-        for a, b in zip(chain[:-1], chain[1:]):  # thumb from its base joint, the others from the knuckle
+        for a, b in zip(chain[:-1], chain[1:]):
             cv2.line(lab, tuple(q[a]), tuple(q[b]), 2 + f, thick)
         cv2.circle(lab, tuple(q[chain[-1]]), int(thick * 0.75), 7 + f, -1)
     cov = np.stack([to_grid((lab == k).astype(np.float32)) for k in range(len(HAND_LABELS))], -1)
@@ -585,14 +559,12 @@ def map_hand(pts, box, size=300, mono=None):
     win_cov = np.take_along_axis(cov, winner[..., None], -1)[..., 0]
     rgb = np.array([c for c, _ in HAND_LABELS], np.float32)[winner]
     ext = finger_extension(pts)
-    fac = np.concatenate([[1.0, 1.0], 0.25 + 0.75 * ext, 0.25 + 0.75 * ext]).astype(np.float32)  # folded = dim
+    fac = np.concatenate([[1.0, 1.0], 0.25 + 0.75 * ext, 0.25 + 0.75 * ext]).astype(np.float32)
     base = HAND_LEVEL if mono is not None else np.array([b for _, b in HAND_LABELS], np.float32)
     gain = (base * fac)[winner]
-    bright = np.clip(win_cov / 0.25, 0, 1) * gain  # a quarter of a tile covered is enough to light it
+    bright = np.clip(win_cov / 0.25, 0, 1) * gain
     return bright[..., None] * (mono if mono is not None else rgb)
 
-
-# --------------------------------------------------------------------------- preview drawing
 
 def draw_view(frame, mode, mask, landmarks, ginfo, accepted, box, zone, height=480, part_labels=None):
     """Camera view with what the tracker sees, plus the framing box and its 15x15 grid."""
@@ -610,7 +582,7 @@ def draw_view(frame, mode, mask, landmarks, ginfo, accepted, box, zone, height=4
         color[part_labels >= 0] = PART_COLOR[part_labels[part_labels >= 0]][:, ::-1].astype(np.uint8)
         cx, cy, bs = box
         k = bs / S
-        M = np.float32([[k, 0, cx - bs / 2], [0, k, cy - bs / 2]])  # box pixels -> frame pixels
+        M = np.float32([[k, 0, cx - bs / 2], [0, k, cy - bs / 2]])
         big = cv2.warpAffine(color, M, (W, H), flags=cv2.INTER_NEAREST)
         has = (big.sum(-1) > 0)[..., None]
         view = np.where(has, cv2.addWeighted(view, 0.45, big, 0.55, 0), view)
@@ -621,13 +593,12 @@ def draw_view(frame, mode, mask, landmarks, ginfo, accepted, box, zone, height=4
                 cv2.line(view, (int(la.x * W), int(la.y * H)), (int(lb.x * W), int(lb.y * H)), (255, 170, 110), 2 * lw)
     if ginfo and ginfo["hand"]:
         pts = [(int(l.x * W), int(l.y * H)) for l in ginfo["landmarks"]]
-        color = (90, 220, 90) if accepted else (60, 160, 255)  # green = counted, orange = below threshold
+        color = (90, 220, 90) if accepted else (60, 160, 255)
         for a, b in HAND_EDGES:
             cv2.line(view, pts[a], pts[b], color, 2 * lw, cv2.LINE_AA)
         x0, y0 = min(p[0] for p in pts), min(p[1] for p in pts)
         cv2.putText(view, f"{ginfo['name'] or '?'} {ginfo['score']:.2f}", (max(x0, 4), max(y0 - 8, 16)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.55 * lw, color, 2, cv2.LINE_AA)
-    # framing box with the LED grid inside it: each cell is one LED
     cx, cy, s = box
     bx0, by0 = cx - s / 2, cy - s / 2
     for i in range(1, N):
@@ -649,7 +620,7 @@ def render_panel(grid_rgb, size):
     for y in range(N):
         for x in range(N):
             c = tuple(int(v) for v in bgr[y, x])
-            base = tuple(max(v, 14) for v in c)  # unlit cells stay faintly visible
+            base = tuple(max(v, 14) for v in c)
             cv2.rectangle(img, (x * cell + gap, y * cell + gap), ((x + 1) * cell - gap, (y + 1) * cell - gap), base, -1)
     glow = cv2.GaussianBlur(img, (0, 0), cell * 0.25)
     return cv2.addWeighted(img, 0.8, glow, 0.5, 0)
@@ -676,7 +647,7 @@ class Recorder:
         self.base = os.path.join(folder, time.strftime("%Y%m%d-%H%M%S"))
         four = cv2.VideoWriter_fourcc(*"mp4v")
         self.writer = cv2.VideoWriter(self.base + ".mp4", four, fps, preview_shape[1::-1])
-        self.raw = cv2.VideoWriter(self.base + "_raw.mp4", four, fps, raw_shape[1::-1])  # rerun models later
+        self.raw = cv2.VideoWriter(self.base + "_raw.mp4", four, fps, raw_shape[1::-1])
         self.file = open(self.base + ".csv", "w", newline="")
         self.csv = csv.DictWriter(self.file, fieldnames=self.FIELDS)
         self.csv.writeheader()
@@ -699,8 +670,6 @@ class Recorder:
         self.writer = None
 
 
-# --------------------------------------------------------------------------- output
-
 def led_order(grid_rgb, serpentine=True, rotate=0, flipx=False):
     """Arrange grid pixels into the order they sit on the strip. Fix wiring here, not in firmware."""
     g = np.rot90(grid_rgb, k=rotate // 90)
@@ -708,7 +677,7 @@ def led_order(grid_rgb, serpentine=True, rotate=0, flipx=False):
         g = g[:, ::-1]
     g = g.copy()
     if serpentine:
-        g[1::2] = g[1::2, ::-1]  # odd rows run right-to-left
+        g[1::2] = g[1::2, ::-1]
     return g.reshape(-1, 3)
 
 
@@ -726,8 +695,8 @@ class LedSerial:
         self.sent_at = 0.0
         self.boot = time.monotonic()
         self.frames = 0
-        self.saw_boot = False   # got the firmware's 'R'
-        self.last_reply = None  # time of the last 'R' or 'K'
+        self.saw_boot = False
+        self.last_reply = None
 
     def poll(self):
         data = self.ser.read(self.ser.in_waiting or 1)
@@ -736,8 +705,6 @@ class LedSerial:
         if b"R" in data or b"K" in data:
             self.ready = True
             self.last_reply = time.monotonic()
-        # Uno resets when the port opens; if its 'R' was missed, try anyway after 2.5 s.
-        # If an ack goes missing, resend after 250 ms instead of stalling.
         now = time.monotonic()
         if not self.ready and ((self.frames == 0 and now - self.boot > 2.5) or (self.frames and now - self.sent_at > 0.25)):
             self.ready = True
@@ -773,7 +740,7 @@ class LedSerial:
 
     def close(self):
         try:
-            self.ser.write(self.HEADER + bytes(N * N * 3) + bytes([0]))  # blank the panel
+            self.ser.write(self.HEADER + bytes(N * N * 3) + bytes([0]))
             self.ser.flush()
         except Exception:
             pass
@@ -801,8 +768,6 @@ def open_arduino(port, baud):
         return None
 
 
-# --------------------------------------------------------------------------- main loop
-
 def ensure_camera_permission(timeout=60):
     """Ask macOS for camera access and wait for the answer (OpenCV asks but gives up immediately)."""
     try:
@@ -811,7 +776,7 @@ def ensure_camera_permission(timeout=60):
         return
     media = AVF.AVMediaTypeVideo
     status = AVF.AVCaptureDevice.authorizationStatusForMediaType_(media)
-    if status == 0:  # not determined yet: show the system prompt and wait
+    if status == 0:
         print("Waiting for you to click Allow on the macOS camera prompt...", flush=True)
         answer = {}
         AVF.AVCaptureDevice.requestAccessForMediaType_completionHandler_(media, lambda ok: answer.setdefault("ok", ok))
@@ -828,9 +793,6 @@ def list_cameras():
     """Camera names in the order OpenCV's AVFoundation backend numbers them."""
     try:
         import AVFoundation as AVF
-        # OpenCV 5's AVFoundation backend numbers video and muxed devices sorted by uniqueID, not in the
-        # system's order. With a C270 plugged in that puts it at index 0 ahead of the built-in camera
-        # (checked 2026-12-07: system order MacBook, C270, iPhone; OpenCV order C270, MacBook, iPhone).
         devs = (list(AVF.AVCaptureDevice.devicesWithMediaType_(AVF.AVMediaTypeVideo))
                 + list(AVF.AVCaptureDevice.devicesWithMediaType_(AVF.AVMediaTypeMuxed)))
         return [str(d.localizedName()) for d in sorted(devs, key=lambda d: str(d.uniqueID()))]
@@ -846,7 +808,7 @@ def probe_camera(index, timeout=2.0):
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1920)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 1080)
     frame, t0 = None, time.monotonic()
-    while time.monotonic() - t0 < timeout:  # first frames can be black while the sensor warms up
+    while time.monotonic() - t0 < timeout:
         ok, f = cap.read()
         if ok:
             frame = f
@@ -884,7 +846,7 @@ def resolve_profile(name, probe=True):
             return str(i), label, got
     found = ", ".join(f"{i}: {names[i] if i < len(names) else '?'} {g[0]}x{g[1]}" if g else f"{i}: no picture"
                       for i, g in seen.items())
-    if named:  # right name, unexpected size (another model or macOS setting): trust the name
+    if named:
         i = named[0]
         size = f"{seen[i][0]}x{seen[i][1]}" if seen[i] else "not giving a picture"
         print(f"warning: {names[i]} is {size}, expected {want[0]}x{want[1]}; using it anyway", flush=True)
@@ -920,7 +882,7 @@ def check_hardware(args):
     if len(ports) > 1 and args.port in (None, "auto"):
         print(f"  several ports {ports}; using {port} (pass --port to pick another)")
     leds = LedSerial(port, args.baud)
-    booted = leds.wait_reply(4.0)  # opening the port resets an Uno; the sketch says 'R' after its self-test
+    booted = leds.wait_reply(4.0)
     print(f"  {port}: " + ("firmware said ready" if booted else
                              "no 'R' yet (fine if the frames below get replies; some boards do not reset on connect)"))
     level = int(255 * min(args.brightness, 0.2))
@@ -1032,11 +994,11 @@ def main():
     hand_s = HandSmoother()
     hand_pts = None
     sim_proc = None
-    if args.sim:  # the simulator decodes the same bytes an Arduino would get
+    if args.sim:
         sim_proc = subprocess.Popen([sys.executable, os.path.join(HERE, "sim.py")] + shlex.split(args.sim_args),
                                     stdout=subprocess.PIPE, text=True)
         args.port = sim_proc.stdout.readline().strip()
-        args.baud = 115200  # virtual ports reject 500000; sim.py paces frames like the real link instead
+        args.baud = 115200
         print(f"simulator on {args.port}", flush=True)
     leds = open_arduino(args.port, args.baud) if args.port else None
     if leds:
@@ -1079,35 +1041,30 @@ def main():
             rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             t_now = time.monotonic()
 
-            # 1. tracking: body mask and pose every frame (they drive zones and framing)
-            # the full-frame mask drives zones and framing; silhouette mode also draws it, so it runs every frame there
             if mode == "silhouette" or mask is None or count % args.mask_every == 0:
                 mask = tracker.mask(rgb)
             landmarks = tracker.landmarks(rgb)
             metrics = body_metrics(landmarks, mask, H / W)
             zone_raw = classify_zone(metrics, args)
             zone = zone_steady.update(zone_raw, t_now)
-            if zone != prev_zone:  # new zone: its default mode returns, gestures start fresh
-                if override != "hand":  # hand mode follows the hand, not the body, so it survives zone changes
+            if zone != prev_zone:
+                if override != "hand":
                     override = None
                 gesture_name = None
                 votes.clear()
                 prev_zone = zone
 
-            # gestures only where the recording showed they read reliably
             gestures_live = tracker.gestures_on and zone in GESTURE_ZONES and mode != "hand"
-            hand_live = mode == "hand"  # hand mode needs the hand points every frame, in any zone
+            hand_live = mode == "hand"
             if not (gestures_live or hand_live):
                 ginfo = None
             elif hand_live or count % args.gesture_every == 0:
                 ginfo = tracker.gesture(rgb)
             hand_pts = hand_s.update(ginfo, W, H, t_now) if hand_live else None
-            if hand_live and t_now - hand_s.last_seen > 2.0:  # hand gone for 2 s: back to the zone's mode
+            if hand_live and t_now - hand_s.last_seen > 2.0:
                 override = None
             accepted = (ginfo["name"] if gestures_live and ginfo and ginfo["hand"] and ginfo["name"] in GESTURE_TO_MODE
                         and ginfo["score"] >= args.gesture_threshold else None)
-            # Voting instead of an unbroken hold: confidence flickers frame to frame, so a gesture
-            # triggers when it wins enough of the last window, and re-arms once it fades.
             votes.append((t_now, accepted))
             while t_now - votes[0][0] > args.gesture_window:
                 votes.popleft()
@@ -1121,29 +1078,28 @@ def main():
                     override = switched = GESTURE_TO_MODE[top]
                     fired_at, fired_text = t_now, f"{top} -> {override}"
                     if override == "hand":
-                        hand_s.last_seen = t_now  # give the hand mode its 2 s grace from the trigger
+                        hand_s.last_seen = t_now
             elif held < args.gesture_votes / 2:
                 gesture_name = None
             mode = override or zone_modes.get(zone, mode)
 
-            # 2. framing + visual mapping
             if not framing:
                 target = None
             elif mode == "hand" and hand_pts is not None:
                 target = hand_box(hand_pts, W, H)
             else:
                 target = target_box(zone, metrics, landmarks, ginfo, W, H, args.margin)
-            framer.speed = 0.3 if mode == "hand" else args.frame_speed  # hands move fast; follow them closely
+            framer.speed = 0.3 if mode == "hand" else args.frame_speed
             box = framer.update(target)
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            motion_level = motion(gray, box)  # always updated so switching to motion has no jump
+            motion_level = motion(gray, box)
             if mode != "parts":
                 part_labels = None
             if mode == "hand":
                 rgbf = (map_hand(hand_pts, box, mono=mono_color if mono else None) if hand_pts is not None
                         else np.zeros((N, N, 3), np.float32))
             elif zone is None:
-                rgbf = np.zeros((N, N, 3), np.float32)  # nobody there: fade out
+                rgbf = np.zeros((N, N, 3), np.float32)
             elif mode == "parts":
                 if part_labels is None or count % args.parts_every == 0:
                     part_labels = parts(rgb, box, landmarks, ginfo, W, H, tracker._ts(), person=mask)
@@ -1158,14 +1114,13 @@ def main():
                 rgbf = level[..., None] * (mono_color if mono else np.array(MODE_COLOR[mode], np.float32))
             if mode == "motion":
                 smooth = rgbf
-            elif mode == "hand":  # points are already smoothed; keep fingers crisp
+            elif mode == "hand":
                 smooth = smooth * 0.15 + rgbf * 0.85
             else:
-                smooth = smooth * 0.4 + rgbf * 0.6  # calm flicker
+                smooth = smooth * 0.4 + rgbf * 0.6
             grid = (smooth * args.brightness).clip(0, 255).astype(np.uint8)
 
-            # 3. serial
-            if args.port == "auto" and leds is None and t_now - last_scan > 2.0:  # plugged in later
+            if args.port == "auto" and leds is None and t_now - last_scan > 2.0:
                 last_scan = t_now
                 leds = open_arduino("auto", args.baud)
                 if leds:
@@ -1173,7 +1128,7 @@ def main():
             if leds:
                 try:
                     leds.send(led_order(grid, not args.no_serpentine, args.rotate, args.flipx))
-                except Exception as e:  # unplugged: keep the preview running, look for it again
+                except Exception as e:
                     print(f"lost {leds.port}: {e}", flush=True)
                     try:
                         leds.ser.close()
@@ -1181,13 +1136,12 @@ def main():
                         pass
                     leds = None
 
-            # 4. preview
             now = time.monotonic()
             fps = fps * 0.9 + (1.0 / max(now - t_prev, 1e-6)) * 0.1
             t_prev = now
             view = draw_view(frame, mode, mask, landmarks, ginfo, accepted, box, zone, part_labels=part_labels)
             panel = render_panel(grid, 480)
-            if now - fired_at < 0.4:  # flash so a trigger is visible even when the mode is unchanged
+            if now - fired_at < 0.4:
                 cv2.rectangle(panel, (0, 0), (panel.shape[1] - 1, panel.shape[0] - 1), (90, 220, 90), 8)
             if not tracker.gestures_on:
                 gtxt = "off"
@@ -1234,7 +1188,7 @@ def main():
                     "hand_y": round(gi.get("y", 0.0), 3), "clipped": int(bool(gi.get("clipped"))),
                     "accepted": accepted or "", "vote_share": round(held, 2), "switched_to": switched,
                     "fps": round(fps, 1)})
-            if now - last_snap > 2:  # latest view on disk, so it can be inspected without screen sharing
+            if now - last_snap > 2:
                 cv2.imwrite(os.path.join(HERE, "snapshots", "latest.png"), preview)
                 last_snap = now
 
@@ -1270,7 +1224,7 @@ def main():
         if leds:
             leds.close()
         if sim_proc:
-            time.sleep(0.3)  # let the blank frame land
+            time.sleep(0.3)
             sim_proc.terminate()
         tracker.close()
         parts.close()

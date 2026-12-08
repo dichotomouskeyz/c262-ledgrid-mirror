@@ -1,5 +1,4 @@
 #!/bin/sh
-# Fetch the official MediaPipe models into this folder.
 cd "$(dirname "$0")"
 B=https://storage.googleapis.com/mediapipe-models
 curl -fLO $B/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite

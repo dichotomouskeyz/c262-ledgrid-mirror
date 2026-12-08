@@ -39,8 +39,6 @@ SCALES = [1.0, 1 / 2, 1 / 3, 1 / 4]
 SCALE_NAMES = {1.0: "true size", 1 / 2: "1/2 scale", 1 / 3: "1/3 scale", 1 / 4: "1/4 scale"}
 
 
-# --------------------------------------------------------------------------- screen
-
 def screen_points_per_mm():
     """Points per mm of the main display (OpenCV draws one image pixel per point on macOS)."""
     try:
@@ -68,13 +66,11 @@ def screen_height_points():
         return 900.0
 
 
-# --------------------------------------------------------------------------- decoding
-
 def strip_to_grid(strip, wiring, origin):
     """Strip-order RGB (225x3) -> where each LED physically sits (15x15x3), per the wiring."""
     g = strip.reshape(N, N, 3).copy()
     if wiring == "serpentine":
-        g[1::2] = g[1::2, ::-1]  # odd rows run back the other way
+        g[1::2] = g[1::2, ::-1]
     if origin.endswith("right"):
         g = g[:, ::-1]
     if origin.startswith("bottom"):
@@ -90,8 +86,6 @@ def fastled_power_scale(strip, max_ma, volts=5.0):
     return min(1.0, limit / mw) if mw > 0 else 1.0, mw / volts
 
 
-# --------------------------------------------------------------------------- optics
-
 class Panel:
     """Renders 15x15 linear LED values as light on the diffuser, at a given pixels-per-mm."""
 
@@ -101,21 +95,21 @@ class Panel:
         self.bleed, self.reflect, self.walls = bleed, reflect, walls
         self.build()
 
-    INTERNAL = 16  # light is computed at 16 px per LED cell (0.5 mm at 33 mm pitch), then scaled for display
+    INTERNAL = 16
 
     def build(self):
         c = self.INTERNAL
-        k = c / self.pitch_mm  # internal px per mm
+        k = c / self.pitch_mm
         self.k = k
-        self.display = max(N * 6, int(round(N * self.pitch_mm * self.ppm)))  # on-screen size in points
-        yy, xx = (np.mgrid[0:c, 0:c] + 0.5 - c / 2) / k  # mm from the LED, which sits mid-cell
+        self.display = max(N * 6, int(round(N * self.pitch_mm * self.ppm)))
+        yy, xx = (np.mgrid[0:c, 0:c] + 0.5 - c / 2) / k
         r2 = xx ** 2 + yy ** 2
         g2 = self.gap_mm ** 2
-        e = (g2 / (g2 + r2)) ** 2  # irradiance from a Lambertian emitter on a plane at the gap distance
+        e = (g2 / (g2 + r2)) ** 2
         e = e / e.max()
         if self.walls:
-            e = (1 - self.reflect) * e + self.reflect * e.mean()  # white walls bounce light back into the cell
-            w = max(1, int(round(self.wall_mm * k / 2)))  # half a wall on each side of the cell
+            e = (1 - self.reflect) * e + self.reflect * e.mean()
+            w = max(1, int(round(self.wall_mm * k / 2)))
             e[:w], e[-w:], e[:, :w], e[:, -w:] = 0, 0, 0, 0
         self.pattern = np.tile(e.astype(np.float32), (N, N))
 
@@ -123,18 +117,16 @@ class Panel:
         """lin: 15x15x3 linear light 0..1 -> BGR uint8 image at physical size."""
         c, k = self.INTERNAL, self.k
         img = np.repeat(np.repeat(lin, c, 0), c, 1) * self.pattern[..., None]
-        if not self.walls:  # nothing stops the spread: light reaches well into neighbouring cells
+        if not self.walls:
             img = cv2.GaussianBlur(img, (0, 0), self.pitch_mm * k * 0.45)
         if self.scatter_mm > 0:
             img = cv2.GaussianBlur(img, (0, 0), self.scatter_mm * k)
         if self.bleed > 0:
             img = img * (1 - self.bleed) + self.bleed * cv2.GaussianBlur(img, (0, 0), self.pitch_mm * k * 0.6)
-        srgb = np.clip(img, 0, 1) ** (1 / 2.2)  # light is linear; the screen expects gamma-encoded values
+        srgb = np.clip(img, 0, 1) ** (1 / 2.2)
         out = cv2.resize(srgb, (self.display, self.display), interpolation=cv2.INTER_LINEAR)
         return (out[..., ::-1] * 255).astype(np.uint8)
 
-
-# --------------------------------------------------------------------------- main
 
 def compose(panel, lin, scale, ppm, ppm_src, args, rate, good, bad, last_ma, power_scale):
     """Panel render plus the info lines and a true-size 5 cm ruler for checking screen calibration."""
@@ -147,7 +139,7 @@ def compose(panel, lin, scale, ppm, ppm_src, args, rate, good, bad, last_ma, pow
             f"{rate:4.1f} frames/s  ok {good}  bad {bad}  draw {last_ma / 1000:.2f} A"
             + (f"  POWER CAPPED to {power_scale:.0%}" if power_scale < 1 else ""),
             f"screen {ppm:.2f} pt/mm ({ppm_src})"]
-    ruler = int(round(50 * ppm))  # 5 cm at true size, whatever the panel scale
+    ruler = int(round(50 * ppm))
     width = max(img.shape[1], ruler + 280)
     bar = np.zeros((26 * len(info) + 44, width, 3), np.uint8)
     for k, line in enumerate(info):
@@ -165,7 +157,7 @@ def compose(panel, lin, scale, ppm, ppm_src, args, rate, good, bad, last_ma, pow
 def pick_scale(panel_mm, ppm, wanted):
     if wanted:
         return wanted
-    room = screen_height_points() - 150  # menu bar, title bar, info text
+    room = screen_height_points() - 150
     for s in SCALES:
         if panel_mm * s * ppm <= room:
             return s
@@ -202,7 +194,7 @@ def main():
     master, slave = pty.openpty()
     tty.setraw(slave)
     os.set_blocking(master, False)
-    print(os.ttyname(slave), flush=True)  # ledgrid --sim reads this line
+    print(os.ttyname(slave), flush=True)
     os.write(master, b"R")
 
     buf = b""
@@ -218,7 +210,7 @@ def main():
         now = time.monotonic()
         if args.seconds and now - t_start > args.seconds:
             break
-        if good + bad == 0 and now - t_ack > 0.5:  # opening the port flushes our 'R'; repeat it until frames come
+        if good + bad == 0 and now - t_ack > 0.5:
             os.write(master, b"R")
             t_ack = now
         try:
@@ -243,11 +235,11 @@ def main():
         if frame is not None:
             power_scale, last_ma = fastled_power_scale(frame, args.max_ma)
             grid = strip_to_grid(frame, args.wiring, args.origin)
-            lin = grid.astype(np.float32) / 255 * power_scale  # PWM duty = light, linear
+            lin = grid.astype(np.float32) / 255 * power_scale
             rate = rate * 0.9 + 0.1 / max(now - t_prev, 1e-3)
             t_prev = now
             dirty = True
-        if ack_pending and (now - t_ack) * 1000 >= args.min_frame_ms:  # pace like the real firmware
+        if ack_pending and (now - t_ack) * 1000 >= args.min_frame_ms:
             os.write(master, b"K")
             ack_pending, t_ack = False, now
 
@@ -266,7 +258,7 @@ def main():
             continue
         if k in (ord("q"), 27):
             break
-        if k in (ord("["), ord("]")):  # screen calibration, saved for next time
+        if k in (ord("["), ord("]")):
             ppm *= 0.98 if k == ord("[") else 1.02
             ppm_src = "saved calibration"
             json.dump({"points_per_mm": ppm}, open(CAL_FILE, "w"))
