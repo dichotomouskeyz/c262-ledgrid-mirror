@@ -3,7 +3,7 @@
 ## Parts
 
 - Logitech C270 webcam (USB)
-- Arduino (Uno or similar 5 V board) with its USB cable
+- Arduino UNO R4 Minima (the team's board; a classic Uno also works) with its USB cable
 - WS2812B strip, GRB order, 30 LEDs/m, so 3.33 cm between LEDs. A 15 x 15 panel is about 50 cm square.
   It takes 225 LEDs; 120 are on hand, so 105 more are needed.
 - 5 V power supply. About 10 A for all 225 LEDs; a smaller one is fine for a single row.
@@ -11,11 +11,23 @@
 
 ## 1. Firmware
 
-1. Install the Arduino IDE, then the FastLED library (Tools > Manage Libraries > search "FastLED").
-2. Open `arduino/ledgrid/ledgrid.ino`.
-3. Tools > Board: pick your board (e.g. Arduino Uno). Tools > Port: pick the one that appears when you plug it in.
-4. Upload.
-5. Close the Serial Monitor if you opened it. It holds the port, and `ledgrid.py` cannot connect while it is open.
+One-time: install the Arduino IDE, then the FastLED library (Tools > Manage Libraries > search "FastLED")
+and the board's core (Tools > Board > Boards Manager > "Arduino UNO R4 Boards").
+
+Then upload from the terminal, no IDE needed:
+
+```bash
+tools/upload_firmware.sh
+```
+
+It compiles `arduino/ledgrid/ledgrid.ino` for the UNO R4 Minima (`arduino:renesas_uno:minima`), finds the
+`/dev/cu.usbmodem*` port, and uploads. Options: `--port <port>`, `--fqbn arduino:avr:uno` for a classic Uno,
+`--compile-only`. The panel flashes red, green, blue when the new firmware starts.
+
+Or in the IDE: open `arduino/ledgrid/ledgrid.ino`, pick the board and port under Tools, and click Upload.
+
+Either way, close the Serial Monitor (or quit the IDE) afterwards. It holds the port, and `ledgrid.py`
+cannot connect while it is open. The script refuses to upload while something holds the port and says what.
 
 The team's own test sketch used Adafruit_NeoPixel. That is fine for checking a strip lights up, but it does not
 understand the frames `ledgrid.py` sends. This repo uses FastLED, so upload `ledgrid.ino` before running the pipeline.
