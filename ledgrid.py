@@ -15,10 +15,12 @@ Each zone has a default display mode (--zone-modes). A gesture or a 1/2/3 key ov
 you change zone. Auto-framing zooms the 15x15 grid onto you so you fill the panel at any distance.
 
 Keys in the preview window:
-    1 silhouette  2 skeleton  3 motion  4 parts  5 hand  c one color / color per part
+    1 silhouette  2 skeleton  3 motion  4 parts  5 hand  c outfit colors / one color / part colors
     f auto-framing  g gestures  m mirror  r record  q / Esc quit
 
-The panel shows one color (--color R,G,B); parts and fingers are told apart by brightness.
+Parts mode draws each part in your own clothing and skin colors (--palette outfit). Black and dark parts
+show dim white with a bright outline. --palette one uses a single color (--color R,G,B) with parts told
+apart by brightness; --palette parts uses a fixed color per part.
 
 Gestures: open palm = parts, victory = skeleton, pointing up = motion, closed fist = hand.
 Hand mode zooms onto your hand and draws each finger as its own line; gestures pause while it is on, and
@@ -26,6 +28,7 @@ it ends when the hand is out of view for 2 s (or press 1-4).
 """
 
 import argparse
+import colorsys
 import os
 import shlex
 import subprocess
@@ -79,6 +82,8 @@ PART_COLOR = np.array([
 PART_WEIGHT = np.array([1.3, 2.0, 1.2, 1.0, 1.0], np.float32)
 PART_LEVEL = np.array([0.7, 1.0, 0.45, 0.28, 0.2], np.float32)
 DEFAULT_COLOR = (255, 200, 140)
+PALETTES = ["outfit", "one", "parts"]
+PALETTE_NAMES = {"outfit": "outfit colors", "one": "one color", "parts": "part colors"}
 PART_BONES = {
     HEAD: [(7, 8), (0, 7), (0, 8)],
     HAND: [(15, 17), (15, 19), (15, 21), (17, 19), (16, 18), (16, 20), (16, 22), (18, 20)],
@@ -412,6 +417,7 @@ class PartMapper:
 
     def __call__(self, frame_rgb, box, landmarks, ginfo, W, H, ts, person=None):
         img = np.ascontiguousarray(crop(frame_rgb, box, 256))
+        self.colors = cv2.resize(img, (self.S, self.S), interpolation=cv2.INTER_AREA)
         res = self.seg.segment_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=img), ts)
         conf = np.stack([cv2.resize(m.numpy_view().squeeze(), (self.S, self.S), interpolation=cv2.INTER_AREA)
                          for m in res.confidence_masks], -1)
@@ -464,6 +470,67 @@ class PartMapper:
         self.seg.close()
 
 
+class OutfitColors:
+    """The camera colors of each part (shirt, pants, skin, hair), made LED-friendly.
+
+    Each part's median color is smoothed over about `tau` seconds. Colors are scaled so the brightest part
+    reaches `top`, which undoes a camera exposing for a bright window. Hue and saturation are kept and the
+    value is lifted to `v_floor`, so navy stays navy. The more a color is lifted the more it is desaturated,
+    so dark brown becomes tan rather than bright orange. Black and dark-gray clothing has no hue to keep: it is
+    drawn dim white and marked `dark`, so PartGrid outlines it. Skin keeps its hue however dark it is.
+    Near-gray parts become white. Torso and legs, and hands and head, are pushed apart when too alike."""
+
+    CLOTHES = (ARM, TORSO, LEG)
+
+    def __init__(self, tau=1.0, v_floor=0.5, s_cap=0.7, dark_level=0.4, top=0.9):
+        self.tau, self.v_floor, self.s_cap, self.dark_level, self.top = tau, v_floor, s_cap, dark_level, top
+        self.rgb = [None] * len(PARTS)
+        self.dark = np.zeros(len(PARTS), bool)
+        self.t = None
+
+    def update(self, img, lab, t):
+        a = 1.0 if self.t is None else 1 - np.exp(-(t - self.t) / self.tau)
+        self.t = t
+        k3 = np.ones((3, 3), np.uint8)
+        for k in range(len(PARTS)):
+            m = lab == k
+            inner = cv2.erode(m.astype(np.uint8), k3) > 0
+            if inner.sum() >= 12:
+                m = inner
+            if m.sum() < 12:
+                continue
+            med = np.median(img[m].astype(np.float32), 0) / 255
+            self.rgb[k] = med if self.rgb[k] is None else self.rgb[k] + (med - self.rgb[k]) * a
+            if k in self.CLOTHES:
+                _, sat, v = colorsys.rgb_to_hsv(*self.rgb[k])
+                if self.dark[k]:
+                    self.dark[k] = v < 0.2 or (v < 0.35 and sat < 0.35)
+                else:
+                    self.dark[k] = v < 0.15 or (v < 0.3 and sat < 0.3)
+
+    def palette(self):
+        cols = np.full((len(PARTS), 3), 0.5, np.float32)
+        hsv = {k: colorsys.rgb_to_hsv(*c) for k, c in enumerate(self.rgb) if c is not None}
+        lit = [v for k, (_, _, v) in hsv.items() if not self.dark[k]]
+        gain = float(np.clip(self.top / max(lit), 1.0, 2.5)) if lit else 1.0
+        for k, (h, sat, v) in hsv.items():
+            if self.dark[k]:
+                cols[k] = self.dark_level
+            elif sat < 0.22 and k in self.CLOTHES:
+                cols[k] = max(min(v * gain, 1.0), self.v_floor)
+            else:
+                v_out = max(min(v * gain, 1.0), self.v_floor)
+                sat_out = min(sat * np.sqrt(max(v, 1e-3) / v_out), self.s_cap)
+                cols[k] = colorsys.hsv_to_rgb(h, sat_out, v_out)
+        for keep, move in ((TORSO, LEG), (HAND, HEAD)):
+            if keep in hsv and move in hsv and np.linalg.norm(cols[keep] - cols[move]) < 0.25:
+                cols[move] = cols[move] * 0.6
+        return cols * 255, self.dark.copy()
+
+    def hand(self):
+        return None if self.rgb[HAND] is None else self.palette()[0][HAND]
+
+
 class PartGrid:
     """Part labels -> 15x15 RGB. Each tile takes its dominant part; tiles split between parts dim,
     which draws a dark seam between, say, a hand and the face behind it.
@@ -476,7 +543,7 @@ class PartGrid:
         self.stick = stick
         self.winner = None
 
-    def __call__(self, lab, mono=None):
+    def __call__(self, lab, mono=None, palette=None, dark=None):
         cov = np.stack([to_grid((lab == k).astype(np.float32)) for k in range(len(PARTS))], -1)
         total = cov.sum(-1)
         score = cov * PART_WEIGHT
@@ -492,7 +559,15 @@ class PartGrid:
         self.winner = np.where(bright > 0, winner, -1)
         if mono is not None:
             return (PART_LEVEL[winner] * bright)[..., None] * mono
-        return PART_COLOR[winner] * bright[..., None]
+        if palette is None:
+            return PART_COLOR[winner] * bright[..., None]
+        out = palette[winner] * bright[..., None]
+        if dark is not None and dark.any():
+            lit = (self.winner >= 0).astype(np.uint8)
+            inside = cv2.erode(lit, np.array([[0, 1, 0], [1, 1, 1], [0, 1, 0]], np.uint8)) > 0
+            edge = (lit > 0) & ~inside & dark[winner]
+            out[edge] = 255 * np.maximum(bright[edge], 0.6)[:, None]
+        return out
 
 
 class HandSmoother:
@@ -691,6 +766,7 @@ class LedSerial:
         self.port = port
         self.ser = serial.serial_for_url(port, baudrate=baud, timeout=0)
         self.lut = (np.linspace(0, 1, 256) ** gamma * 255).round().astype(np.uint8)
+        self.lut[8:] = np.maximum(self.lut[8:], 1)
         self.ready = False
         self.sent_at = 0.0
         self.boot = time.monotonic()
@@ -941,7 +1017,10 @@ def main():
     ap.add_argument("--brightness", type=float, default=0.6, help="0..1, also limits power draw")
     ap.add_argument("--color", default=",".join(map(str, DEFAULT_COLOR)),
                     help="R,G,B of the one panel color; parts and fingers differ by brightness (c toggles)")
-    ap.add_argument("--multicolor", action="store_true", help="start with a color per part instead (c toggles)")
+    ap.add_argument("--palette", choices=PALETTES, default="outfit",
+                    help="outfit: parts in your clothing and skin colors; one: --color, parts by brightness; "
+                         "parts: a fixed color per part (c cycles)")
+    ap.add_argument("--multicolor", action="store_true", help="same as --palette parts")
     ap.add_argument("--stick", type=float, default=1.3,
                     help="how much another part must beat a tile's current part to take it over (1 = off)")
     ap.add_argument("--frame-deadband", type=float, default=0.06,
@@ -990,7 +1069,8 @@ def main():
     parts = PartMapper()
     part_grid = PartGrid(args.stick)
     mono_color = np.array([float(v) for v in args.color.split(",")], np.float32)
-    mono = not args.multicolor
+    palette = "parts" if args.multicolor else args.palette
+    outfit = OutfitColors()
     hand_s = HandSmoother()
     hand_pts = None
     sim_proc = None
@@ -1096,14 +1176,21 @@ def main():
             if mode != "parts":
                 part_labels = None
             if mode == "hand":
-                rgbf = (map_hand(hand_pts, box, mono=mono_color if mono else None) if hand_pts is not None
+                hand_color = outfit.hand() if palette == "outfit" else None
+                tint = (hand_color if hand_color is not None else mono_color) if palette != "parts" else None
+                rgbf = (map_hand(hand_pts, box, mono=tint) if hand_pts is not None
                         else np.zeros((N, N, 3), np.float32))
             elif zone is None:
                 rgbf = np.zeros((N, N, 3), np.float32)
             elif mode == "parts":
                 if part_labels is None or count % args.parts_every == 0:
                     part_labels = parts(rgb, box, landmarks, ginfo, W, H, tracker._ts(), person=mask)
-                rgbf = part_grid(part_labels, mono_color if mono else None)
+                    outfit.update(parts.colors, part_labels, t_now)
+                if palette == "outfit":
+                    cols, dark = outfit.palette()
+                    rgbf = part_grid(part_labels, palette=cols, dark=dark)
+                else:
+                    rgbf = part_grid(part_labels, mono_color if palette == "one" else None)
             else:
                 if mode == "silhouette":
                     level = map_silhouette(crop(mask, box, 150))
@@ -1111,7 +1198,7 @@ def main():
                     level = map_skeleton(landmarks, box, W, H)
                 else:
                     level = motion_level
-                rgbf = level[..., None] * (mono_color if mono else np.array(MODE_COLOR[mode], np.float32))
+                rgbf = level[..., None] * (np.array(MODE_COLOR[mode], np.float32) if palette == "parts" else mono_color)
             if mode == "motion":
                 smooth = rgbf
             elif mode == "hand":
@@ -1157,7 +1244,7 @@ def main():
                 gtxt = "ready"
             status = (f"zone {zone or 'nobody'}  |  {mode}{' (override)' if override else ''}  |  "
                       f"gestures: {gtxt}  |  size {metrics['scale']:.2f}  |  "
-                      f"framing {'on' if framing else 'off'}  |  {'one color' if mono else 'multicolor'}  |  "
+                      f"framing {'on' if framing else 'off'}  |  {PALETTE_NAMES[palette]}  |  "
                       f"{fps:4.1f} fps")
             if leds:
                 status += f"  |  arduino: {leds.status()}, {leds.frames} frames"
@@ -1202,7 +1289,7 @@ def main():
                     if override == "hand":
                         hand_s.last_seen = time.monotonic()
                 if k == ord("c"):
-                    mono = not mono
+                    palette = PALETTES[(PALETTES.index(palette) + 1) % len(PALETTES)]
                 if k == ord("f"):
                     framing = not framing
                 if k == ord("m"):

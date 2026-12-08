@@ -20,11 +20,12 @@ python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 Wiring, firmware upload and first hardware test: [HARDWARE.md](HARDWARE.md).
 
-Keys: 1 silhouette, 2 skeleton, 3 motion, 4 parts, 5 hand, f framing, g gestures, m mirror, r record, q quit.
+Keys: 1 silhouette, 2 skeleton, 3 motion, 4 parts, 5 hand, c palette, f framing, g gestures, m mirror, r record, q quit.
 
-The panel uses one color (`--color 255,200,140` by default); head, hands, arms, torso and legs differ by
-brightness, and in hand mode neighbouring fingers alternate between two levels. `c` or `--multicolor` switches
-to a color per part.
+Parts mode shows each part in your own clothing and skin colors (`--palette outfit`, the default). Colors
+are sampled from the camera and smoothed over about a second; black or dark clothing shows as dim white
+with a brighter outline so it stays visible. `c` cycles to one color (`--palette one`, `--color R,G,B`,
+parts told apart by brightness) and to a fixed color per part (`--palette parts`).
 
 ## Simulate the panel at physical size
 
