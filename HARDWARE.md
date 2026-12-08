@@ -78,7 +78,9 @@ all good
 `--port auto` finds the Arduino, and keeps looking if you plug it in after starting. The status bar shows
 `arduino: connected usbmodem1101, N frames` with N climbing. It shows `waiting for board` just after
 connecting, `no reply from ...` if the board stops answering, and `not found` if nothing is plugged in.
-Raise `--brightness` once the power supply is confirmed (default 0.6).
+`--brightness` is the share of full LED output, applied after gamma so colors keep their hue (default 0.3).
+At 0.2 each LED reaches at most 20% of full, so the whole panel at white draws at most about 2.7 A;
+the firmware also caps it at 4 A. Raise it once the power supply is confirmed.
 
 If the image is rotated or mirrored on the panel, fix it with `--rotate 90|180|270` or `--flipx`, not in the
 firmware.

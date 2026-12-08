@@ -286,7 +286,7 @@ def target_box(zone, m, landmarks, ginfo, W, H, margin):
             xs = [l.x * W for l in ginfo["landmarks"]]
             ys = [l.y * H for l in ginfo["landmarks"]]
             x0, y0, x1, y1 = min(x0, min(xs)), min(y0, min(ys)), max(x1, max(xs)), max(y1, max(ys))
-    size = float(np.clip(max(x1 - x0, y1 - y0) * margin, 0.2 * H, W))
+    size = float(np.clip(max(x1 - x0, y1 - y0) * margin, 0.2 * H, min(W, H)))
     cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
     cx = float(np.clip(cx, size / 2, W - size / 2)) if size <= W else W / 2
     cy = float(np.clip(cy, size / 2, H - size / 2)) if size <= H else H / 2
@@ -595,7 +595,7 @@ class HandSmoother:
 def hand_box(pts, W, H, margin=1.35):
     """Square box around the hand so it fills the panel."""
     (x0, y0), (x1, y1) = pts.min(0), pts.max(0)
-    size = float(np.clip(max(x1 - x0, y1 - y0) * margin, 0.15 * H, W))
+    size = float(np.clip(max(x1 - x0, y1 - y0) * margin, 0.15 * H, min(W, H)))
     cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
     cx = float(np.clip(cx, size / 2, W - size / 2)) if size <= W else W / 2
     cy = float(np.clip(cy, size / 2, H - size / 2)) if size <= H else H / 2
@@ -761,12 +761,11 @@ class LedSerial:
 
     HEADER = bytes([0xA5, 0x5A])
 
-    def __init__(self, port, baud, gamma=2.2):
+    def __init__(self, port, baud, gamma=2.2, brightness=1.0):
         import serial
         self.port = port
         self.ser = serial.serial_for_url(port, baudrate=baud, timeout=0)
-        self.lut = (np.linspace(0, 1, 256) ** gamma * 255).round().astype(np.uint8)
-        self.lut[8:] = np.maximum(self.lut[8:], 1)
+        self.lut = (np.linspace(0, 1, 256) ** gamma * 255 * brightness).round().astype(np.uint8)
         self.ready = False
         self.sent_at = 0.0
         self.boot = time.monotonic()
@@ -830,7 +829,7 @@ def find_arduino_ports():
     return sorted(p for pat in pats for p in glob.glob(pat))
 
 
-def open_arduino(port, baud):
+def open_arduino(port, baud, brightness=1.0):
     """--port auto picks the first Arduino-looking port; returns None if there is none (yet)."""
     if port == "auto":
         ports = find_arduino_ports()
@@ -838,7 +837,7 @@ def open_arduino(port, baud):
             return None
         port = ports[0]
     try:
-        return LedSerial(port, baud)
+        return LedSerial(port, baud, brightness=brightness)
     except Exception as e:
         print(f"could not open {port}: {e}", flush=True)
         return None
@@ -957,11 +956,11 @@ def check_hardware(args):
         return 1
     if len(ports) > 1 and args.port in (None, "auto"):
         print(f"  several ports {ports}; using {port} (pass --port to pick another)")
-    leds = LedSerial(port, args.baud)
+    leds = LedSerial(port, args.baud, brightness=min(args.brightness, 0.2))
     booted = leds.wait_reply(4.0)
     print(f"  {port}: " + ("firmware said ready" if booted else
                              "no 'R' yet (fine if the frames below get replies; some boards do not reset on connect)"))
-    level = int(255 * min(args.brightness, 0.2))
+    level = 255
     for name, rgb in (("red", (level, 0, 0)), ("green", (0, level, 0)), ("blue", (0, 0, level))):
         leds.ready = True
         leds.send(np.tile(np.uint8(rgb), (N * N, 1)))
@@ -1014,7 +1013,8 @@ def main():
                     help="drive the true-size panel simulator (sim.py) through a virtual serial port")
     ap.add_argument("--sim-args", default="", help='extra sim.py options, e.g. "--gap-mm 30 --origin top-right"')
     ap.add_argument("--baud", type=int, default=500000)
-    ap.add_argument("--brightness", type=float, default=0.6, help="0..1, also limits power draw")
+    ap.add_argument("--brightness", type=float, default=0.3,
+                    help="0..1, share of full LED output (and current); applied after gamma so colors keep their hue")
     ap.add_argument("--color", default=",".join(map(str, DEFAULT_COLOR)),
                     help="R,G,B of the one panel color; parts and fingers differ by brightness (c toggles)")
     ap.add_argument("--palette", choices=PALETTES, default="outfit",
@@ -1080,7 +1080,7 @@ def main():
         args.port = sim_proc.stdout.readline().strip()
         args.baud = 115200
         print(f"simulator on {args.port}", flush=True)
-    leds = open_arduino(args.port, args.baud) if args.port else None
+    leds = open_arduino(args.port, args.baud, args.brightness) if args.port else None
     if leds:
         print(f"LEDs on {leds.port}", flush=True)
     elif args.port == "auto":
@@ -1205,11 +1205,11 @@ def main():
                 smooth = smooth * 0.15 + rgbf * 0.85
             else:
                 smooth = smooth * 0.4 + rgbf * 0.6
-            grid = (smooth * args.brightness).clip(0, 255).astype(np.uint8)
+            grid = smooth.clip(0, 255).astype(np.uint8)
 
             if args.port == "auto" and leds is None and t_now - last_scan > 2.0:
                 last_scan = t_now
-                leds = open_arduino("auto", args.baud)
+                leds = open_arduino("auto", args.baud, args.brightness)
                 if leds:
                     print(f"LEDs on {leds.port}", flush=True)
             if leds:
@@ -1227,7 +1227,7 @@ def main():
             fps = fps * 0.9 + (1.0 / max(now - t_prev, 1e-6)) * 0.1
             t_prev = now
             view = draw_view(frame, mode, mask, landmarks, ginfo, accepted, box, zone, part_labels=part_labels)
-            panel = render_panel(grid, 480)
+            panel = render_panel((grid * args.brightness ** (1 / 2.2)).astype(np.uint8), 480)
             if now - fired_at < 0.4:
                 cv2.rectangle(panel, (0, 0), (panel.shape[1] - 1, panel.shape[0] - 1), (90, 220, 90), 8)
             if not tracker.gestures_on:
