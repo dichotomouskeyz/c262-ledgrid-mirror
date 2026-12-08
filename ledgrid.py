@@ -11,11 +11,11 @@ Distance zones (from shoulder width and which body parts are in view):
     close  seated or near the camera   frames head, shoulders and raised hands   gestures on
     upper  standing a few meters back  frames head to hips                       gestures on
     full   whole body in view          frames the whole figure                   gestures off
-Each zone has a default display mode (--zone-modes). A gesture or a 1/2/3 key overrides it until
-you change zone. Auto-framing zooms the 15x15 grid onto you so you fill the panel at any distance.
+Each zone has a default display mode (--zone-modes). A 1-5 key overrides it until another key changes it
+(0 returns to the zone default). A gesture overrides it until you change zone. Auto-framing zooms the 15x15 grid onto you so you fill the panel at any distance.
 
 Keys in the preview window:
-    1 silhouette  2 skeleton  3 motion  4 parts  5 hand  c outfit colors / one color / part colors
+    1 silhouette  2 skeleton  3 motion  4 parts  5 hand  0 zone default  c outfit colors / one color / part colors
     f auto-framing  g gestures  m mirror  r record  q / Esc quit
 
 Parts mode draws each part in your own clothing and skin colors (--palette outfit). Black and dark parts
@@ -1093,6 +1093,7 @@ def main():
     mirror = True
     zone = prev_zone = None
     override = None
+    override_by = None
     smooth = np.zeros((N, N, 3), np.float32)
     part_labels = None
     mask = None
@@ -1128,8 +1129,8 @@ def main():
             zone_raw = classify_zone(metrics, args)
             zone = zone_steady.update(zone_raw, t_now)
             if zone != prev_zone:
-                if override != "hand":
-                    override = None
+                if override_by == "gesture" and override != "hand":
+                    override = override_by = None
                 gesture_name = None
                 votes.clear()
                 prev_zone = zone
@@ -1141,8 +1142,8 @@ def main():
             elif hand_live or count % args.gesture_every == 0:
                 ginfo = tracker.gesture(rgb)
             hand_pts = hand_s.update(ginfo, W, H, t_now) if hand_live else None
-            if hand_live and t_now - hand_s.last_seen > 2.0:
-                override = None
+            if hand_live and override_by == "gesture" and t_now - hand_s.last_seen > 2.0:
+                override = override_by = None
             accepted = (ginfo["name"] if gestures_live and ginfo and ginfo["hand"] and ginfo["name"] in GESTURE_TO_MODE
                         and ginfo["score"] >= args.gesture_threshold else None)
             votes.append((t_now, accepted))
@@ -1156,6 +1157,7 @@ def main():
                 if gesture_name != top:
                     gesture_name = top
                     override = switched = GESTURE_TO_MODE[top]
+                    override_by = "gesture"
                     fired_at, fired_text = t_now, f"{top} -> {override}"
                     if override == "hand":
                         hand_s.last_seen = t_now
@@ -1285,9 +1287,11 @@ def main():
                 if k in (ord("q"), 27):
                     break
                 if k in (ord("1"), ord("2"), ord("3"), ord("4"), ord("5")):
-                    override = MODES[k - ord("1")]
+                    override, override_by = MODES[k - ord("1")], "key"
                     if override == "hand":
                         hand_s.last_seen = time.monotonic()
+                if k == ord("0"):
+                    override = override_by = None
                 if k == ord("c"):
                     palette = PALETTES[(PALETTES.index(palette) + 1) % len(PALETTES)]
                 if k == ord("f"):

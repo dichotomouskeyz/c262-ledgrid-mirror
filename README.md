@@ -20,7 +20,8 @@ python3.12 -m venv .venv && .venv/bin/pip install -r requirements.txt
 
 Wiring, firmware upload and first hardware test: [HARDWARE.md](HARDWARE.md).
 
-Keys: 1 silhouette, 2 skeleton, 3 motion, 4 parts, 5 hand, c palette, f framing, g gestures, m mirror, r record, q quit.
+Keys: 1 silhouette, 2 skeleton, 3 motion, 4 parts, 5 hand, 0 zone default, c palette, f framing, g gestures, m mirror, r record, q quit. A mode key holds
+until another key changes it; a gesture holds until you change distance zone.
 
 Parts mode shows each part in your own clothing and skin colors (`--palette outfit`, the default). Colors
 are sampled from the camera and smoothed over about a second; black or dark clothing shows as dim white
