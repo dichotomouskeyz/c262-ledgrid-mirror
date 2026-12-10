@@ -10,12 +10,19 @@ Distance zones (from shoulder width and which body parts are in view):
     upper  standing a few meters back  frames head to hips                       gestures on
     full   whole body in view          frames the whole figure                   gestures off
 Each zone has a default display mode (--zone-modes). A gesture or a 1/2/3 key overrides it until
-you change zone. Auto-framing zooms the 15x15 grid onto you so you fill the panel at any distance.
+you change zone. The view is fixed by default (near = big, far = small); with --framing or the f key,
+auto-framing zooms the 15x15 grid onto you so you fill the panel at any distance.
 
 Keys in the preview window:
     1 silhouette  2 skeleton  3 motion  4 parts  f auto-framing  g gestures  m mirror  r record  q / Esc quit
 
 Gestures: open palm = parts, victory = skeleton, pointing up = motion.
+Mode switching (gestures and the 1-4 keys) is off unless you pass --switching: the main figure
+always shows colored body parts.
+
+Ghost loop (ghost.py): each visitor's motion and voice are recorded. The next visitor sees the
+previous one replayed as a stick figure behind them and hears their voice, distorted.
+--no-ghost turns it all off, --no-voice keeps the motion only.
 """
 
 import argparse
@@ -28,6 +35,8 @@ import numpy as np
 import mediapipe as mp
 from mediapipe.tasks.python import BaseOptions
 from mediapipe.tasks.python import vision
+
+from ghost import EFFECTS, GhostLoop, Voice
 
 N = 15  # grid size
 
@@ -43,11 +52,60 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 MODELS = os.path.join(HERE, "models")
 
 MODES = ["silhouette", "skeleton", "motion", "parts"]
-MODE_COLOR = {  # RGB, before brightness and gamma
-    "silhouette": (255, 190, 110),
-    "skeleton": (110, 170, 255),
-    "motion": (255, 255, 255),
+# Color palettes (RGB, before brightness and gamma). Pick one with --palette.
+# "monet" is a muted palette from Monet's Water Lily Pond (bridge painting): soft, dusty, not saturated.
+# The LED gamma (2.2) maps these screen colors to the LEDs, so the panel keeps their soft look.
+#   #9FBDD7 sky blue   #3E644D deep green   #D4EAC3 pale mint
+#   #EED56E soft yellow   #E1B7BE dusty pink   #AA7998 mauve
+PALETTES = {
+    "monet": {
+        "mode": {
+            "silhouette": (159, 189, 215),  # #9FBDD7 sky blue, the sky and water
+            "skeleton": (212, 234, 195),    # #D4EAC3 pale mint, like the bridge railings
+            "motion": (238, 213, 110),      # #EED56E soft yellow, sunlight on the water
+        },
+        "parts": [
+            (225, 183, 190),  # head: #E1B7BE dusty pink, the lily blossoms
+            (238, 213, 110),  # hands: #EED56E soft yellow, the warmest color, so gestures stand out
+            (212, 234, 195),  # arms: #D4EAC3 pale mint
+            (159, 189, 215),  # torso: #9FBDD7 sky blue
+            (170, 121, 152),  # legs: #AA7998 mauve
+        ],
+        # #3E644D deep green is too dark to light a body part well on the LEDs, so it is not used here.
+        # The previous visitor's ghost: #3E644D deep green, lifted so the LEDs can show it. It stays
+        # dimmer than every body-part color, so it reads as being behind the main figure.
+        "ghost": (100, 162, 125),
+        "ghost_hand": (150, 235, 185),  # the ghost's hands: the same green, a little brighter
+        # Idle pond, shown while nobody is close: rippling water, lilies that bloom and fade, and
+        # far-away people as pale shapes.
+        "pond": {"water": (159, 189, 215), "deep": (100, 162, 125),
+                 "lilies": [(225, 183, 190), (238, 213, 110), (170, 121, 152)], "far": (212, 234, 195)},
+        "preview_tint": (215, 189, 159),   # BGR of #9FBDD7, silhouette overlay in the camera view
+        "preview_bones": (195, 234, 212),  # BGR of #D4EAC3, skeleton lines in the camera view
+    },
+    "original": {
+        "mode": {
+            "silhouette": (255, 190, 110),
+            "skeleton": (110, 170, 255),
+            "motion": (255, 255, 255),
+        },
+        "parts": [
+            (255, 205, 150),  # head: warm white
+            (80, 255, 170),   # hands: green, they carry the gestures so they stand out
+            (255, 140, 70),   # arms: orange
+            (110, 140, 255),  # torso: blue
+            (190, 110, 255),  # legs: violet
+        ],
+        "ghost": (110, 170, 255),
+        "ghost_hand": (190, 225, 255),
+        "pond": {"water": (110, 140, 255), "deep": (60, 90, 200),
+                 "lilies": [(255, 205, 150), (255, 140, 70), (190, 110, 255)], "far": (200, 220, 255)},
+        "preview_tint": (60, 140, 255),
+        "preview_bones": (255, 170, 110),
+    },
 }
+PALETTE = PALETTES["monet"]
+MODE_COLOR = PALETTE["mode"]
 ZONES = ["close", "upper", "full"]
 DEFAULT_ZONE_MODES = "close=parts,upper=parts,full=parts"
 GESTURE_ZONES = {"close", "upper"}  # the recording showed hands unreadable / false readings in full view
@@ -56,13 +114,7 @@ GESTURE_TO_MODE = {"Open_Palm": "parts", "Victory": "skeleton", "Pointing_Up": "
 # Body parts: each LED tile shows one part, so a hand in front of the face stays a hand.
 PARTS = ["head", "hand", "arm", "torso", "leg"]
 HEAD, HAND, ARM, TORSO, LEG = range(5)
-PART_COLOR = np.array([  # RGB
-    (255, 205, 150),  # head: warm white
-    (80, 255, 170),   # hands: green, they carry the gestures so they stand out
-    (255, 140, 70),   # arms: orange
-    (110, 140, 255),  # torso: blue
-    (190, 110, 255),  # legs: violet
-], np.float32)
+PART_COLOR = np.array(PALETTE["parts"], np.float32)  # RGB, order matches PARTS
 PART_WEIGHT = np.array([1.3, 2.0, 1.2, 1.0, 1.0], np.float32)  # a tile partly covered by a hand goes to the hand
 PART_BONES = {  # pose landmark segments that belong to each part
     HEAD: [(7, 8), (0, 7), (0, 8)],
@@ -91,7 +143,7 @@ class Tracker:
             running_mode=video, output_confidence_masks=True))
         self.pose = vision.PoseLandmarker.create_from_options(vision.PoseLandmarkerOptions(
             base_options=BaseOptions(model_asset_path=os.path.join(MODELS, "pose_landmarker_lite.task")),
-            running_mode=video))
+            running_mode=video, num_poses=3))  # several people may be in view; the biggest is the main figure
         self.gestures = None
         if use_gestures:
             self.gestures = vision.GestureRecognizer.create_from_options(vision.GestureRecognizerOptions(
@@ -100,6 +152,9 @@ class Tracker:
         self.gestures_on = use_gestures
         self.t0 = time.monotonic()
         self.last_ts = -1
+        self.main_xy = None     # where the person we follow was last seen (shoulder midpoint, 0..1)
+        self.lost_since = None  # when that person stopped being found
+        self.switched = False   # True on the frame where we start following somebody else
 
     def _ts(self):
         ts = int((time.monotonic() - self.t0) * 1000)
@@ -113,7 +168,37 @@ class Tracker:
 
     def landmarks(self, rgb):
         res = self.pose.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), self._ts())
-        return res.pose_landmarks[0] if res.pose_landmarks else None
+        return self.follow(res.pose_landmarks, time.monotonic())
+
+    def follow(self, poses, now, same_dist=0.2, takeover=1.25, grace=0.6):
+        """Pick the main person out of everybody found, and notice when it becomes somebody else.
+
+        We keep following the same person (the pose closest to where they were). Somebody else
+        takes over when they are clearly bigger (nearer), or when our person has been gone for
+        `grace` seconds. A shorter disappearance is treated as a tracking hiccup, not a new person.
+        """
+        self.switched = False
+        if not poses:
+            return None
+        centers = [((p[L_SHOULDER].x + p[R_SHOULDER].x) / 2, (p[L_SHOULDER].y + p[R_SHOULDER].y) / 2) for p in poses]
+        big = max(range(len(poses)), key=lambda i: pose_size(poses[i]))
+        if self.main_xy is None:
+            pick = big
+        else:
+            dist = [float(np.hypot(c[0] - self.main_xy[0], c[1] - self.main_xy[1])) for c in centers]
+            same = int(np.argmin(dist))
+            if dist[same] <= same_dist:  # our person is still here
+                self.lost_since = None
+                pick = big if pose_size(poses[big]) > takeover * pose_size(poses[same]) else same
+                self.switched = pick != same
+            else:  # only other people in view
+                if self.lost_since is None:
+                    self.lost_since = now
+                if now - self.lost_since < grace:
+                    return None
+                pick, self.switched, self.lost_since = big, True, None
+        self.main_xy = centers[pick]
+        return poses[pick]
 
     def gesture(self, rgb):
         """Raw gesture reading, no threshold applied, so recordings show exactly where it falls off."""
@@ -145,9 +230,32 @@ class Tracker:
 
 # --------------------------------------------------------------------------- zones
 
+def pose_size(landmarks):
+    """How big (= how near) a person is: shoulder width as a share of the frame width. A person
+    standing side-on has almost no shoulder width, so torso height counts too, scaled to match."""
+    def vis(i):
+        return (landmarks[i].visibility or 0) > 0.5
+    sw = abs(landmarks[L_SHOULDER].x - landmarks[R_SHOULDER].x) if vis(L_SHOULDER) and vis(R_SHOULDER) else 0.0
+    sh = [landmarks[i].y for i in (L_SHOULDER, R_SHOULDER) if vis(i)]
+    hp = [landmarks[i].y for i in (L_HIP, R_HIP) if vis(i)]
+    torso = abs(np.mean(hp) - np.mean(sh)) / 1.67 if sh and hp else 0.0
+    return float(max(sw, torso))
+
+
+def is_near(m, min_size, was_near):
+    """True when the tracked person is close enough to be the main figure. People far behind are
+    ignored. Once somebody counts as near they may shrink a little before they stop counting, so a
+    person standing right at the limit does not flicker."""
+    limit = min_size * (0.8 if was_near else 1.0)
+    if m["size"] > 0:
+        return m["size"] >= limit
+    return m["mask_area"] >= (0.10 if was_near else 0.14)  # no skeleton found: only a large silhouette counts
+
+
 def body_metrics(landmarks, mask):
     """Distance cues that do not depend on camera height: shoulder width and which joints are in view."""
-    m = {"person": False, "shoulder_w": 0.0, "hips": 0, "knees": 0, "ankles": 0, "mask_area": 0.0, "bbox": None}
+    m = {"person": False, "shoulder_w": 0.0, "size": 0.0, "hips": 0, "knees": 0, "ankles": 0, "mask_area": 0.0,
+         "bbox": None}
     if mask is not None:
         person = mask > 0.5
         m["mask_area"] = float(person.mean())
@@ -163,6 +271,7 @@ def body_metrics(landmarks, mask):
             return (lm.visibility or 0) > 0.5 and 0 <= lm.x <= 1 and 0 <= lm.y <= 1
         if seen(L_SHOULDER) and seen(R_SHOULDER):
             m["shoulder_w"] = abs(landmarks[L_SHOULDER].x - landmarks[R_SHOULDER].x)  # share of frame width
+        m["size"] = pose_size(landmarks)
         m["hips"] = int(seen(L_HIP) or seen(R_HIP))
         m["knees"] = int(any(seen(i) for i in KNEES))
         m["ankles"] = int(any(seen(i) for i in ANKLES))
@@ -277,16 +386,20 @@ def map_silhouette(mask_crop):
     return np.clip((g - 0.15) / 0.6, 0, 1)  # contrast: partly covered cells fade, full cells saturate
 
 
-def map_skeleton(landmarks, box, W, H, size=300):
-    canvas = np.zeros((size, size), np.float32)
+def skeleton_points(landmarks, box, W, H):
+    """Visible joints as positions inside the framing box (0..1), so a pose can be stored and redrawn later."""
     if landmarks is None:
-        return to_grid(canvas)
+        return {}
     cx, cy, bs = box
     x0, y0 = cx - bs / 2, cy - bs / 2
-    pts = {}
-    for i, lm in enumerate(landmarks):
-        if (lm.visibility or 0) > 0.5:
-            pts[i] = (int((lm.x * W - x0) / bs * size), int((lm.y * H - y0) / bs * size))
+    return {i: (float(np.clip((lm.x * W - x0) / bs, -2, 3)), float(np.clip((lm.y * H - y0) / bs, -2, 3)))
+            for i, lm in enumerate(landmarks) if (lm.visibility or 0) > 0.5}
+
+
+def draw_skeleton(points, size=300):
+    """Stick figure from skeleton_points() -> 15x15 brightness."""
+    canvas = np.zeros((size, size), np.float32)
+    pts = {i: (int(u * size), int(v * size)) for i, (u, v) in points.items()}
     thick = size // N  # about one LED wide after downsampling, at any zoom
     for a, b in POSE_EDGES:
         if a in pts and b in pts and a not in FACE_POINTS and b not in FACE_POINTS:
@@ -296,6 +409,28 @@ def map_skeleton(landmarks, box, W, H, size=300):
         fx, fy = np.mean(face, axis=0).astype(int)
         cv2.circle(canvas, (int(fx), int(fy)), int(thick * 1.3), 1.0, -1, cv2.LINE_AA)
     return np.clip(to_grid(canvas) * 1.8, 0, 1)
+
+
+def draw_hands(points, size=300):
+    """A dot on each hand of a stick figure -> 15x15 brightness, so hands can get their own color."""
+    canvas = np.zeros((size, size), np.float32)
+    for joints in ((15, 17, 19, 21), (16, 18, 20, 22)):  # wrist and knuckles, one hand each
+        pts = [points[i] for i in joints if i in points]
+        if pts:
+            u, v = np.mean(pts, axis=0)
+            cv2.circle(canvas, (int(u * size), int(v * size)), int(size // N * 0.75), 1.0, -1, cv2.LINE_AA)
+    return np.clip(to_grid(canvas) * 1.8, 0, 1)
+
+
+def rebox(points, src, dst):
+    """Move stored joint positions from one framing box to another."""
+    (sx, sy, ss), (dx, dy, ds) = src, dst
+    return {i: ((u * ss + sx - ss / 2 - (dx - ds / 2)) / ds, (v * ss + sy - ss / 2 - (dy - ds / 2)) / ds)
+            for i, (u, v) in points.items()}
+
+
+def map_skeleton(landmarks, box, W, H, size=300):
+    return draw_skeleton(skeleton_points(landmarks, box, W, H), size)
 
 
 class MotionMapper:
@@ -410,6 +545,40 @@ def map_parts(lab):
     return PART_COLOR[winner] * bright[..., None]
 
 
+class Pond:
+    """What the panel shows while nobody is close enough to be the main figure, so it never sits
+    dark: slow ripples of water, a few lilies that bloom and fade at random spots, and anybody
+    far away as a pale shape. It is dimmer than a main figure and fades out when one arrives."""
+
+    def __init__(self, strength=0.6, lilies=4):
+        self.strength, self.count = strength, lilies
+        self.rng = np.random.default_rng()
+        self.yy, self.xx = np.mgrid[0:N, 0:N].astype(np.float32)
+        self.lilies = []  # (x, y, start time, seconds, color)
+
+    def __call__(self, t, far=None):
+        p = PALETTE["pond"]
+        xx, yy = self.xx, self.yy
+        a = 0.5 + 0.5 * np.sin(xx * 0.55 + t * 0.45 + 1.4 * np.sin(yy * 0.42 + t * 0.21))  # two slow wave
+        b = 0.5 + 0.5 * np.sin(yy * 0.60 - t * 0.30 + 1.1 * np.sin(xx * 0.37 - t * 0.17))  # patterns crossing
+        tint = b[..., None]
+        img = (0.2 + 0.8 * a * b)[..., None] * (tint * np.array(p["water"], np.float32)
+                                                + (1 - tint) * np.array(p["deep"], np.float32))
+        self.lilies = [l for l in self.lilies if t < l[2] + l[3]]
+        while len(self.lilies) < self.count:
+            self.lilies.append((self.rng.uniform(0, N - 1), self.rng.uniform(0, N - 1), t + self.rng.uniform(0, 4),
+                                self.rng.uniform(4, 9), p["lilies"][int(self.rng.integers(len(p["lilies"])))]))
+        for x, y, t0, dur, color in self.lilies:
+            if t > t0:
+                glow = np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / 1.6) * np.sin(np.pi * (t - t0) / dur)
+                glow = glow[..., None]
+                img = img * (1 - 0.8 * glow) + np.array(color, np.float32) * glow
+        if far is not None:
+            f = far[..., None]
+            img = img * (1 - 0.7 * f) + np.array(p["far"], np.float32) * f
+        return img * self.strength
+
+
 # --------------------------------------------------------------------------- preview drawing
 
 def draw_view(frame, mode, mask, landmarks, ginfo, accepted, box, zone, height=480, part_labels=None):
@@ -419,7 +588,7 @@ def draw_view(frame, mode, mask, landmarks, ginfo, accepted, box, zone, height=4
     lw = max(1, round(W / 480))
     if mode == "silhouette" and mask is not None:
         tint = np.zeros_like(view)
-        tint[:] = (60, 140, 255)
+        tint[:] = PALETTE["preview_tint"]
         m = (mask > 0.5)[..., None]
         view = np.where(m, cv2.addWeighted(view, 0.5, tint, 0.5, 0), view)
     if mode == "parts" and part_labels is not None:
@@ -436,7 +605,7 @@ def draw_view(frame, mode, mask, landmarks, ginfo, accepted, box, zone, height=4
         for a, b in POSE_EDGES:
             la, lb = landmarks[a], landmarks[b]
             if (la.visibility or 0) > 0.5 and (lb.visibility or 0) > 0.5:
-                cv2.line(view, (int(la.x * W), int(la.y * H)), (int(lb.x * W), int(lb.y * H)), (255, 170, 110), 2 * lw)
+                cv2.line(view, (int(la.x * W), int(la.y * H)), (int(lb.x * W), int(lb.y * H)), PALETTE["preview_bones"], 2 * lw)
     if ginfo and ginfo["hand"]:
         pts = [(int(l.x * W), int(l.y * H)) for l in ginfo["landmarks"]]
         color = (90, 220, 90) if accepted else (60, 160, 255)  # green = counted, orange = below threshold
@@ -601,7 +770,9 @@ def list_cameras():
         types = [AVF.AVCaptureDeviceTypeBuiltInWideAngleCamera, AVF.AVCaptureDeviceTypeExternal]
         session = AVF.AVCaptureDeviceDiscoverySession.discoverySessionWithDeviceTypes_mediaType_position_(
             types, AVF.AVMediaTypeVideo, 0)
-        return [str(d.localizedName()) for d in session.devices()]
+        # OpenCV numbers cameras sorted by uniqueID, not in discovery order
+        devices = sorted(session.devices(), key=lambda d: str(d.uniqueID()))
+        return [str(d.localizedName()) for d in devices]
     except Exception:
         return []
 
@@ -659,7 +830,10 @@ def main():
     ap.add_argument("--full-shoulders", type=float, default=None,
                     help="shoulder width below which you are 'full' (also 'full' when ankles are in view)")
     ap.add_argument("--zone-window", type=float, default=0.8, help="seconds a new zone must win before switching")
-    ap.add_argument("--no-framing", action="store_true", help="start with auto-framing off (f toggles)")
+    ap.add_argument("--framing", action="store_true",
+                    help="start with auto-framing on: the view zooms onto the main person (f toggles). Default is a "
+                         "fixed view, so near people look big and far people small")
+    ap.add_argument("--no-framing", action="store_true", help=argparse.SUPPRESS)  # old flag: fixed view is the default now
     ap.add_argument("--frame-speed", type=float, default=0.12, help="0..1 per frame, how fast framing follows")
     ap.add_argument("--margin", type=float, default=1.15, help="space around you inside the frame")
     ap.add_argument("--no-gestures", action="store_true")
@@ -674,13 +848,45 @@ def main():
     ap.add_argument("--headless", action="store_true", help="no window (for testing)")
     ap.add_argument("--frames", type=int, default=0, help="stop after N frames (0 = run until q)")
     ap.add_argument("--snapshot", help="write the last preview image here")
+    ap.add_argument("--switching", action="store_true",
+                    help="let gestures and the 1-4 keys change the main figure's mode (default: locked to parts)")
+    ap.add_argument("--no-ghost", action="store_true", help="do not record visitors or replay the previous one")
+    ap.add_argument("--no-voice", action="store_true", help="ghost motion only, no microphone or speakers")
+    ap.add_argument("--ghost-gap", type=float, default=2.0,
+                    help="seconds the frame must be empty before the next person counts as a new visitor")
+    ap.add_argument("--ghost-max", type=float, default=60.0, help="longest motion kept per visitor, seconds")
+    ap.add_argument("--min-size", type=float, default=None,
+                    help="people smaller than this are too far away and are ignored (see 'size' in the status bar "
+                         "for the live value; default: 0.45 x --full-shoulders)")
+    ap.add_argument("--no-idle", action="store_true",
+                    help="keep the panel dark while nobody is close (default: an idle pond animation plays)")
+    ap.add_argument("--idle-brightness", type=float, default=0.6,
+                    help="how bright the idle pond is next to a main figure, 0..1")
+    ap.add_argument("--fade", type=float, default=2.0,
+                    help="seconds the ghost and its voice take to fade in and out; the main figure takes half")
+    ap.add_argument("--voice-effect", choices=list(EFFECTS) + ["random"], default="underwater",
+                    help="how the previous visitor's voice is changed; random picks a new one per visitor")
+    ap.add_argument("--voice-amount", type=float, default=0.45,
+                    help="for the underwater effect: 0 is almost the plain voice, 1 is deep and murky")
+    ap.add_argument("--voice-pitch", type=float, default=0.82,
+                    help="for the ghost effect: pitch, below 1 is lower and slower")
+    ap.add_argument("--voice-echo", type=float, default=0.45, help="for the ghost effect: echo strength, 0..0.8")
+    ap.add_argument("--palette", choices=list(PALETTES), default="monet", help="LED color palette")
     args = ap.parse_args()
+    global PALETTE, MODE_COLOR, PART_COLOR
+    PALETTE = PALETTES[args.palette]
+    MODE_COLOR = PALETTE["mode"]
+    PART_COLOR = np.array(PALETTE["parts"], np.float32)
+    print(f"palette: {args.palette}", flush=True)
     zone_modes = parse_zone_modes(args.zone_modes)
     prof = CAMERA_PROFILES[args.profile]
     if args.close_shoulders is None:
         args.close_shoulders = prof["close_shoulders"]
     if args.full_shoulders is None:
         args.full_shoulders = prof["full_shoulders"]
+    if args.min_size is None:
+        args.min_size = 1.2 * args.full_shoulders  # only people standing close count
+    print(f"main figure: people with size below {args.min_size:.2f} are too far away and ignored", flush=True)
     if args.camera is None:
         args.camera, cam_name = resolve_profile(args.profile)
         print(f"profile {args.profile}: using camera {args.camera} ({cam_name})", flush=True)
@@ -691,13 +897,30 @@ def main():
     parts = PartMapper()
     leds = LedSerial(args.port, args.baud) if args.port else None
     zone_steady = Steady(args.zone_window, 0.7)
+    pond = None if args.no_idle else Pond(args.idle_brightness)
+    ghosts = None
+    if not args.no_ghost:
+        voice = None
+        if not args.no_voice:
+            try:
+                voice = Voice(args.voice_effect, args.voice_pitch, args.voice_echo, fade=args.fade,
+                              amount=args.voice_amount)
+                print(f"voice: microphone {voice.mic_name!r}, speakers {voice.speaker_name!r}, "
+                      f"effect {args.voice_effect}", flush=True)
+            except Exception as e:
+                print(f"voice: off, could not open the microphone ({e})", flush=True)
+        ghosts = GhostLoop(voice, gap=args.ghost_gap, max_len=args.ghost_max, fade=args.fade)
     framer = None
-    framing = not args.no_framing
+    framing = args.framing and not args.no_framing
 
     mirror = True
     zone = prev_zone = None
     override = None
     smooth = np.zeros((N, N, 3), np.float32)
+    near = False
+    depth, ghost_front, front_mix = None, False, 0.0  # is the ghost nearer to the camera than the main person?
+    changed = False  # the main person was replaced by somebody else, not yet told to the ghost loop
+    presence, t_frame = 0.0, None  # main figure opacity: eases in when somebody arrives, out when they leave
     part_labels = None
     mask = None
     gesture_name, ginfo = None, None
@@ -731,7 +954,11 @@ def main():
                 mask = tracker.mask(rgb)
             landmarks = tracker.landmarks(rgb)
             metrics = body_metrics(landmarks, mask)
-            zone_raw = classify_zone(metrics, args)
+            changed = changed or tracker.switched
+            near = is_near(metrics, args.min_size, near)
+            if not near:  # only people far behind: same as nobody, so the next visitor can trigger
+                landmarks = None
+            zone_raw = classify_zone(metrics, args) if near else None
             zone = zone_steady.update(zone_raw, t_now)
             if zone != prev_zone:  # new zone: its default mode returns, gestures start fresh
                 override, gesture_name = None, None
@@ -763,6 +990,8 @@ def main():
             elif held < args.gesture_votes / 2:
                 gesture_name = None
             mode = override or zone_modes.get(zone, mode)
+            if not args.switching:  # the main figure always shows colored body parts
+                override, mode = None, "parts"
 
             # 2. framing + visual mapping
             target = target_box(zone, metrics, landmarks, ginfo, W, H, args.margin) if framing else None
@@ -785,8 +1014,52 @@ def main():
                 else:
                     level = motion_level
                 rgbf = level[..., None] * np.array(MODE_COLOR[mode], np.float32)
-            smooth = rgbf if mode == "motion" else smooth * 0.4 + rgbf * 0.6  # calm flicker
-            grid = (smooth * args.brightness).clip(0, 255).astype(np.uint8)
+            # Nobody there: keep the last figure and let it fade out, so it does not vanish in a blink.
+            if zone is not None or args.fade <= 0:
+                smooth = rgbf if mode == "motion" else smooth * 0.4 + rgbf * 0.6  # calm flicker
+            dt_frame = t_now - t_frame if t_frame is not None else 0.0
+            step = dt_frame / max(args.fade / 2, 1e-3)
+            t_frame = t_now
+            presence = min(presence + step, 1.0) if zone is not None else max(presence - step, 0.0)
+            shown = presence * presence * (3 - 2 * presence)
+            main = smooth * shown
+            out = main
+            if ghosts:  # the previous visitor's stick figure, behind the main figure
+                present = zone is not None
+                if present and changed:  # somebody else stepped in without a pause: they are the next visitor
+                    ghosts.handoff()
+                if present or not ghosts.active:
+                    changed = False
+                # The ghost is stored in the fixed camera view, with how big (= how near) the person was,
+                # so it replays in the place and at the size it really had.
+                home = framer.default
+                here = (skeleton_points(landmarks, home, W, H), metrics["size"]) if present else ({}, 0.0)
+                ghost, ghost_alpha = ghosts.update(present, here, t_now)
+                if not ghost:
+                    depth, ghost_front, front_mix = None, False, 0.0
+                else:
+                    gpts, gsize = ghost
+                    gpts = rebox(gpts, home, box)
+                    # Who is nearer the camera? Bigger = nearer. The order only flips when the difference
+                    # is clear, and then it cross-fades, so two people at the same distance do not flicker.
+                    if present and gsize > 0 and metrics["size"] > 0:
+                        ratio = gsize / metrics["size"]
+                        depth = ratio if depth is None else depth * 0.8 + ratio * 0.2
+                        ghost_front = depth > 1.12 or (ghost_front and depth > 0.9)
+                    turn = dt_frame / 0.4
+                    front_mix = min(front_mix + turn, 1.0) if ghost_front else max(front_mix - turn, 0.0)
+                    glevel, ghands = draw_skeleton(gpts)[..., None], draw_hands(gpts)[..., None]
+                    ghost_rgb = (glevel * (1 - ghands) * np.array(PALETTE["ghost"], np.float32)
+                                 + ghands * np.array(PALETTE["ghost_hand"], np.float32)) * ghost_alpha
+                    cover = np.clip(main.max(-1) / 60.0, 0, 1)[..., None]
+                    behind = main + (1 - cover) * ghost_rgb                    # main person hides the ghost
+                    gcover = np.clip(np.maximum(glevel, ghands) * 1.5, 0, 1) * ghost_alpha
+                    front = main * (1 - gcover) + ghost_rgb                    # ghost hides the main person
+                    out = behind * (1 - front_mix) + front * front_mix
+            if pond and shown < 1:  # nobody close: the idle pond, with far-away people as pale shapes
+                far = np.clip(to_grid(crop(mask, box, 150)) * 2.2, 0, 1) if mask is not None else None
+                out = out + pond(t_now, far) * (1 - shown)
+            grid = (out * args.brightness).clip(0, 255).astype(np.uint8)
 
             # 3. serial
             if leds:
@@ -800,7 +1073,9 @@ def main():
             panel = render_panel(grid, 480)
             if now - fired_at < 0.4:  # flash so a trigger is visible even when the mode is unchanged
                 cv2.rectangle(panel, (0, 0), (panel.shape[1] - 1, panel.shape[0] - 1), (90, 220, 90), 8)
-            if not tracker.gestures_on:
+            if not args.switching:
+                gtxt = "locked"
+            elif not tracker.gestures_on:
                 gtxt = "off"
             elif not gestures_live:
                 gtxt = "not in this zone"
@@ -811,8 +1086,10 @@ def main():
             else:
                 gtxt = "ready"
             status = (f"zone {zone or 'nobody'}  |  {mode}{' (override)' if override else ''}  |  "
-                      f"gestures: {gtxt}  |  shoulders {metrics['shoulder_w']:.2f}  |  "
+                      f"gestures: {gtxt}  |  size {metrics['size']:.2f} (min {args.min_size:.2f})  |  "
                       f"framing {'on' if framing else 'off'}  |  {fps:4.1f} fps")
+            if ghosts:
+                status += f"  |  {ghosts.status()}"
             if leds:
                 status += f"  |  serial {leds.frames}"
             width = view.shape[1] + panel.shape[1]
@@ -848,7 +1125,7 @@ def main():
                 k = cv2.waitKey(1) & 0xFF
                 if k in (ord("q"), 27):
                     break
-                if k in (ord("1"), ord("2"), ord("3"), ord("4")):
+                if args.switching and k in (ord("1"), ord("2"), ord("3"), ord("4")):
                     override = MODES[k - ord("1")]
                 if k == ord("f"):
                     framing = not framing
@@ -868,6 +1145,8 @@ def main():
         if args.snapshot and preview is not None:
             cv2.imwrite(args.snapshot, preview)
         rec.stop()
+        if ghosts:
+            ghosts.close()
         if leds:
             leds.close()
         tracker.close()
